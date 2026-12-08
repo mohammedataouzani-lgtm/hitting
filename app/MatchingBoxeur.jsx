@@ -87,15 +87,6 @@ function AdversaireCard({ adversaire, onPress }) {
           </View>
         </View>
       </View>
-
-      {/* Séparateur + Match % */}
-      <View style={styles.advMatchWrap}>
-        <View style={styles.advSeparator} />
-        <View style={styles.advMatchContent}>
-          <Text style={styles.advMatchPct}>{adversaire.match} %</Text>
-          <Text style={styles.advMatchLabel}>MATCH</Text>
-        </View>
-      </View>
     </TouchableOpacity>
   );
 }
@@ -356,36 +347,5 @@ const styles = StyleSheet.create({
     color: '#AAA',
     letterSpacing: 0.4,
     marginTop: 1,
-  },
-
-  // MATCH %
-  advMatchWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingLeft: 10,
-  },
-  advSeparator: {
-    width: 1,
-    height: '80%',
-    backgroundColor: '#E8E8E8',
-    marginRight: 12,
-  },
-  advMatchContent: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    minWidth: 50,
-  },
-  advMatchPct: {
-    fontSize: 20,
-    fontWeight: '900',
-    color: '#42A5F5',
-    lineHeight: 24,
-  },
-  advMatchLabel: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: '#42A5F5',
-    letterSpacing: 0.5,
-    marginTop: 2,
   },
 });

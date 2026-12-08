@@ -13,7 +13,7 @@ const SECTIONS = [
   {
     heading: "Éditeur de l'application",
     body:
-      "STREAM & CO\nStatut : Association loi 1901\nN° RNA : W931031000\nAdresse (siège social) : 7 Bâtiment A, 16 B boulevard Aristide Briand, 93100 Montreuil\nEmail de contact : hitting.contact@gmail.com",
+      "STREAM & CO\nStatut : Association loi 1901\nN° RNA : W931031000\nAdresse (siège social) : 7 Bâtiment A, 16 B boulevard Aristide Briand, 93100 Montreuil\nEmail de contact : hitting.contact@gmail.com\nTéléphone : 07 49 36 84 62",
   },
   {
     heading: 'Directrice de la publication',
@@ -41,7 +41,7 @@ const SECTIONS = [
   },
   {
     heading: 'Contact',
-    body: 'Pour toute question relative à ces mentions légales : hitting.contact@gmail.com',
+    body: 'Pour toute question relative à ces mentions légales : hitting.contact@gmail.com ou 07 49 36 84 62',
   },
 ];
 

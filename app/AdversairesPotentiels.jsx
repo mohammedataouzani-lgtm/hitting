@@ -35,10 +35,6 @@ function AdversaireCard({ match, onPress }) {
           ))}
         </View>
       </View>
-      <View style={s.matchScore}>
-        <Text style={s.matchPct}>95 %</Text>
-        <Text style={s.matchLbl}>MATCH</Text>
-      </View>
     </TouchableOpacity>
   );
 }
@@ -188,9 +184,6 @@ const s = StyleSheet.create({
   statItem: { alignItems: 'center' },
   statVal: { fontSize: 15, fontWeight: '900', color: '#111', lineHeight: 18 },
   statLbl: { fontSize: 9, fontWeight: '600', color: '#AAA', letterSpacing: 0.5 },
-  matchScore: { alignItems: 'center', paddingLeft: 12, borderLeftWidth: 1, borderLeftColor: '#F0F0F0', marginLeft: 8 },
-  matchPct: { fontSize: 20, fontWeight: '900', color: '#2196F3' },
-  matchLbl: { fontSize: 9, fontWeight: '700', color: '#2196F3', letterSpacing: 1 },
   loadingContainer: { alignItems: 'center', paddingTop: 60, gap: 12 },
   loadingTxt: { color: '#888', fontSize: 14 },
   emptyContainer: { alignItems: 'center', paddingTop: 60, paddingHorizontal: 32 },
