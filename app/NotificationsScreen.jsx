@@ -356,7 +356,7 @@ const markAsSeen = async () => {
     }
   };
 
-  const isEmpty = demandes.length === 0 && boxeursValides.length === 0 && boxeursEnAttente.length === 0 && combatsATraiter.length === 0; boxeursRefuses.length === 0;
+  const isEmpty = demandes.length === 0 && boxeursValides.length === 0 && boxeursEnAttente.length === 0 && combatsATraiter.length === 0 && boxeursRefuses.length === 0;
 
   return (
     <View style={s.container}>

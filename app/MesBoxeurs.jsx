@@ -56,16 +56,30 @@ const FIELD_LABELS = {
   niveau: "Niveau",
 };
 
-function BoxerCard({ boxer, onEdit, onPress }) {
+function BoxerCard({ boxer, onEdit, onPress, onResume }) {
   const borderColor = boxer.sexe === "F" ? "#E91E63" : "#2196F3";
+
+  const handlePress = () => {
+    if (boxer.refuse) {
+      onResume && onResume(boxer); // fiche refusée → reprise de la saisie
+    } else if (!boxer.enAttente) {
+      onPress && onPress(boxer);
+    }
+  };
 
   return (
     <TouchableOpacity
       activeOpacity={0.7}
-      onPress={() => !boxer.enAttente && onPress && onPress(boxer)}
+      onPress={handlePress}
       style={[
         s.card,
-        { borderLeftColor: boxer.enAttente ? "#BDBDBD" : borderColor },
+        {
+          borderLeftColor: boxer.refuse
+            ? "#E53935"
+            : boxer.enAttente
+              ? "#BDBDBD"
+              : borderColor,
+        },
         boxer.enAttente && { opacity: 0.5 }, // ✅ grisé si en attente
       ]}
     >
@@ -91,7 +105,20 @@ function BoxerCard({ boxer, onEdit, onPress }) {
               </Text>
             </View>
           )}
+          {boxer.refuse && (
+            <View style={s.refuseBadge}>
+              <Text style={s.refuseBadgeTxt}>Refusé</Text>
+            </View>
+          )}
         </View>
+        {boxer.refuse && (
+          <>
+            <Text style={s.refuseMotif} numberOfLines={2}>
+              Motif : {boxer.motifRefus || "aucun motif précisé"}
+            </Text>
+            <Text style={s.refuseAction}>Toucher pour corriger et renvoyer ›</Text>
+          </>
+        )}
         <Text style={s.cardMeta}>
           {boxer.categorie} · {boxer.poids} · {boxer.kg}
         </Text>
@@ -110,7 +137,7 @@ function BoxerCard({ boxer, onEdit, onPress }) {
           ))}
         </View>
       </View>
-      {!boxer.enAttente && ( // ✅ bouton édition masqué si en attente
+      {!boxer.enAttente && !boxer.refuse && ( // ✅ bouton édition masqué si en attente ou refusé
         <TouchableOpacity
           style={[s.editBtn, { backgroundColor: borderColor + "18" }]}
           onPress={(e) => {
@@ -127,7 +154,22 @@ function BoxerCard({ boxer, onEdit, onPress }) {
 
 const INPUT_ACCESSORY_ID = "numericDoneBoxeur";
 
-function AddBoxeurSheet({ visible, onClose, onAdd }) {
+// Airtable renvoie la date au format AAAA-MM-JJ ; le formulaire travaille en JJ/MM/AAAA.
+const isoVersDateFormulaire = (iso) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || "");
+  if (!m) return { texte: "", date: null };
+  const [, aaaa, mm, jj] = m;
+  return {
+    texte: `${jj}/${mm}/${aaaa}`,
+    date: new Date(Number(aaaa), Number(mm) - 1, Number(jj)),
+  };
+};
+
+// Sans `boxeurARenvoyer` : création d'un boxeur (addBoxeurEnAttente).
+// Avec `boxeurARenvoyer` (fiche refusée) : formulaire prérempli, puis renvoi
+// de la même fiche en validation (resoumettreBoxeur) et appel de `onResent`.
+function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) {
+  const modeRenvoi = !!boxeurARenvoyer;
   const slideAnim = useRef(new Animated.Value(height)).current;
   const backdropAnim = useRef(new Animated.Value(0)).current;
   const prenomRef = useRef(null);
@@ -173,6 +215,31 @@ function AddBoxeurSheet({ visible, onClose, onAdd }) {
   const [defaites, setDefaites] = useState("");
   const [nuls, setNuls] = useState("");
   const [ko, setKo] = useState("");
+
+  // Reprise d'une fiche refusée : on remet ce que le coach avait saisi.
+  // Les photos déjà envoyées sont gardées telles quelles (pas de base64) :
+  // elles ne sont renvoyées au serveur que si le coach en choisit une nouvelle.
+  React.useEffect(() => {
+    if (!visible || !boxeurARenvoyer) return;
+    const b = boxeurARenvoyer;
+    const date = isoVersDateFormulaire(b.dateNaissance);
+    setNom(b.nom || "");
+    setPrenom(b.prenom || "");
+    setDateNaissance(date.texte);
+    setDateObj(date.date);
+    setSexe(SEXES.includes(b.sexe) ? b.sexe : null);
+    setNiveau(NIVEAUX.includes(b.niveau) ? b.niveau : null);
+    setPoids(b.poids ? String(b.poids) : "");
+    setCategoriePoids(b.categoriePoids || null);
+    setNumeroLicence(b.numeroLicence ? String(b.numeroLicence) : "");
+    setVictoires(b.vic ? String(b.vic) : "");
+    setDefaites(b.def ? String(b.def) : "");
+    setNuls(b.nuls ? String(b.nuls) : "");
+    setKo(b.ko ? String(b.ko) : "");
+    setPhotoBoxeur(b.photo ? { uri: b.photo, base64: null } : null);
+    setPhotoLicence(b.photoLicence ? { uri: b.photoLicence, base64: null } : null);
+    setErrors({});
+  }, [visible, boxeurARenvoyer]);
 
   const handlePickPhotoBoxeur = async () => {
     const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -318,10 +385,11 @@ function AddBoxeurSheet({ visible, onClose, onAdd }) {
 
     setLoading(true);
     const t0 = Date.now();
+    const endpoint = modeRenvoi ? "resoumettreBoxeur" : "addBoxeurEnAttente";
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
       console.warn(
-        "⏱️ [handleSubmit] Timeout 15 s atteint → abort de addBoxeurEnAttente",
+        `⏱️ [handleSubmit] Timeout 15 s atteint → abort de ${endpoint}`,
       );
       controller.abort();
     }, 15000);
@@ -354,10 +422,10 @@ function AddBoxeurSheet({ visible, onClose, onAdd }) {
       const clubId = coachData.clubId;
       const clubName = coachData.clubName;
       const coachEmail = coachData.email;
-      console.log("④ [handleSubmit] coach OK, appel de addBoxeurEnAttente…");
+      console.log(`④ [handleSubmit] coach OK, appel de ${endpoint}…`);
 
       const response = await fetch(
-        "https://europe-west9-hitting-23de9.cloudfunctions.net/addBoxeurEnAttente",
+        `https://europe-west9-hitting-23de9.cloudfunctions.net/${endpoint}`,
         {
           method: "POST",
           signal: controller.signal,
@@ -366,6 +434,7 @@ function AddBoxeurSheet({ visible, onClose, onAdd }) {
             Authorization: `Bearer ${idToken}`,
           },
           body: JSON.stringify({
+            ...(modeRenvoi ? { boxeurId: boxeurARenvoyer.id } : {}),
             nom,
             prenom,
             dateNaissance,
@@ -389,8 +458,22 @@ function AddBoxeurSheet({ visible, onClose, onAdd }) {
       );
 
       console.log("⑤ [handleSubmit] réponse HTTP:", response.status);
-      if (!response.ok) throw new Error(`addBoxeurEnAttente a répondu ${response.status}`);
+      if (!response.ok) {
+        const err = new Error(`${endpoint} a répondu ${response.status}`);
+        err.status = response.status;
+        throw err;
+      }
       console.log(`✅ [handleSubmit] terminé en ${Date.now() - t0} ms`);
+
+      if (modeRenvoi) {
+        Alert.alert(
+          "✅ Demande renvoyée",
+          "Vos corrections ont été envoyées. Un administrateur va examiner à nouveau la demande.",
+        );
+        onResent && onResent();
+        handleClose();
+        return;
+      }
 
       Alert.alert(
         "✅ Demande envoyée",
@@ -423,12 +506,16 @@ function AddBoxeurSheet({ visible, onClose, onAdd }) {
         `❌ [handleSubmit] échec après ${Date.now() - t0} ms:`,
         aborted ? "requête interrompue (timeout 15 s)" : error?.message || error,
       );
-      Alert.alert(
-        "Erreur",
-        aborted
-          ? "Délai dépassé. Vérifiez votre connexion et réessayez."
-          : "Impossible d'ajouter le boxeur. Veuillez réessayer.",
-      );
+      let message = aborted
+        ? "Délai dépassé. Vérifiez votre connexion et réessayez."
+        : "Impossible d'ajouter le boxeur. Veuillez réessayer.";
+      if (!aborted && modeRenvoi) {
+        message =
+          error?.status === 409
+            ? "Cette demande n'est plus refusée : elle a peut-être déjà été renvoyée. Rafraîchissez la liste."
+            : "Impossible de renvoyer la demande. Veuillez réessayer.";
+      }
+      Alert.alert("Erreur", message);
     } finally {
       clearTimeout(timeoutId);
       setLoading(false);
@@ -456,7 +543,9 @@ function AddBoxeurSheet({ visible, onClose, onAdd }) {
           <TouchableOpacity onPress={handleClose} style={s.closeBtn}>
             <Text style={s.closeBtnTxt}>✕</Text>
           </TouchableOpacity>
-          <Text style={s.sheetTitle}>Ajouter un boxeur</Text>
+          <Text style={s.sheetTitle}>
+            {modeRenvoi ? "Corriger la demande" : "Ajouter un boxeur"}
+          </Text>
           <View style={{ width: 36 }} />
         </View>
 
@@ -477,6 +566,17 @@ function AddBoxeurSheet({ visible, onClose, onAdd }) {
             keyboardShouldPersistTaps="handled"
             keyboardDismissMode="interactive"
           >
+            {modeRenvoi && (
+              <View style={s.refuseBanner}>
+                <Text style={s.refuseBannerTitle}>Demande refusée</Text>
+                <Text style={s.refuseBannerTxt}>
+                  {boxeurARenvoyer.motifRefus || "Aucun motif précisé."}
+                </Text>
+                <Text style={s.refuseBannerHint}>
+                  Corrigez ce qui est indiqué puis renvoyez la demande.
+                </Text>
+              </View>
+            )}
             <View style={s.boxeurPhotoSection}>
               <View style={s.boxeurPhotoContainer}>
                 {photoBoxeur ? (
@@ -784,7 +884,9 @@ function AddBoxeurSheet({ visible, onClose, onAdd }) {
     {loading ? (
       <ActivityIndicator color="#fff" />
     ) : (
-      <Text style={s.submitTxt}>Enregistrer le boxeur</Text>
+      <Text style={s.submitTxt}>
+        {modeRenvoi ? "Renvoyer la demande" : "Enregistrer le boxeur"}
+      </Text>
     )}
   </LinearGradient>
 </TouchableOpacity>
@@ -814,6 +916,8 @@ export default function MesBoxeursScreen({ navigation, route }) {
   const [sheetVisible, setSheetVisible] = useState(false);
   const [editSheetVisible, setEditSheetVisible] = useState(false);
   const [boxeurToEdit, setBoxeurToEdit] = useState(null);
+  // Fiche refusée en cours de correction (saisie d'origine + id + motif)
+  const [boxeurARenvoyer, setBoxeurARenvoyer] = useState(null);
   const [filterSexe, setFilterSexe] = useState(null);
   const [filterPoids, setFilterPoids] = useState(null);
 
@@ -902,7 +1006,14 @@ React.useEffect(() => {
           defHitting: b.defHitting || 0,
           nulsHitting: b.nulsHitting || 0,
           koHitting: b.koHitting || 0,
-          enAttente: b.enAttente || false,
+          // Le serveur marque aussi les refusés `enAttente` (compatibilité
+          // avec les anciennes versions) : ici une fiche refusée n'est que `refuse`.
+          enAttente: (b.enAttente && !b.refuse) || false,
+          refuse: b.refuse || false,
+          motifRefus: b.motifRefus || "",
+          // Fiche refusée : saisie d'origine telle que renvoyée par le
+          // serveur, pour préremplir le formulaire de renvoi.
+          saisie: b.refuse ? b : null,
           avatar:
             b.photo ||
             (b.sexe === "Femme"
@@ -1130,6 +1241,9 @@ React.useEffect(() => {
               boxer={boxer}
               onEdit={handleEditBoxeur}
               onPress={(b) => navigation.navigate("FicheBoxeur", { boxer: b })}
+              onResume={(b) =>
+                setBoxeurARenvoyer({ ...b.saisie, id: b.id, motifRefus: b.motifRefus })
+              }
             />
           ))}
           {filteredBoxeurs.length === 0 && (
@@ -1146,6 +1260,13 @@ React.useEffect(() => {
   visible={sheetVisible}
   onClose={() => setSheetVisible(false)}
   onAdd={handleAddBoxeur}
+/>
+{/* Reprise d'une fiche refusée : même formulaire, prérempli */}
+<AddBoxeurSheet
+  visible={!!boxeurARenvoyer}
+  boxeurARenvoyer={boxeurARenvoyer}
+  onClose={() => setBoxeurARenvoyer(null)}
+  onResent={fetchBoxeurs}
 />
 <EditBoxeurSheet
   visible={editSheetVisible}
@@ -1486,6 +1607,30 @@ const s = StyleSheet.create({
     fontSize: 13,
     fontWeight: "600",
   },
+  // Fiche refusée : badge et motif sur la carte, bandeau dans le formulaire
+  refuseBadge: {
+    backgroundColor: "#FFEBEE",
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderWidth: 1,
+    borderColor: "#E53935",
+  },
+  refuseBadgeTxt: { fontSize: 10, fontWeight: "700", color: "#E53935" },
+  refuseMotif: { fontSize: 12, color: "#C62828", marginTop: 4, lineHeight: 16 },
+  refuseAction: { fontSize: 11, fontWeight: "700", color: "#E53935", marginTop: 4, marginBottom: 6 },
+  refuseBanner: {
+    backgroundColor: "#FFF5F5",
+    borderWidth: 1,
+    borderColor: "#EF5350",
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    marginBottom: 16,
+  },
+  refuseBannerTitle: { color: "#D32F2F", fontSize: 13, fontWeight: "800", marginBottom: 4 },
+  refuseBannerTxt: { color: "#B71C1C", fontSize: 13, lineHeight: 18 },
+  refuseBannerHint: { color: "#888", fontSize: 12, marginTop: 6 },
   accessoryBar: {
   flexDirection: "row",
   justifyContent: "flex-end",

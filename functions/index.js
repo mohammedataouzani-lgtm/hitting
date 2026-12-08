@@ -425,12 +425,14 @@ exports.getBoxeurs = onRequest({
         ...(statsHitting.get(b.id) || { vicHitting: 0, defHitting: 0, nulsHitting: 0, koHitting: 0 }),
       }));
 
-      // Boxeurs en attente
+      // Boxeurs en attente de validation ou refusés : les refusés restent
+      // visibles pour que le coach puisse corriger et renvoyer sa demande.
       const recordsEnAttente = await base('Boxeurs en attente').select({
-        filterByFormula: `AND(FIND("${coachEmail}", ARRAYJOIN({Liaison vers Coach})), {Statut de validation} = "En attente")`
+        filterByFormula: `AND(FIND("${coachEmail}", ARRAYJOIN({Liaison vers Coach})), OR({Statut de validation} = "En attente", {Statut de validation} = "Refusé"))`
       }).all();
       boxeursEnAttente = recordsEnAttente.map(record => {
         const f = record.fields || {};
+        const refuse = f['Statut de validation'] === 'Refusé';
         return {
           id: record.id,
           nom: f['Nom'] || '',
@@ -445,7 +447,16 @@ exports.getBoxeurs = onRequest({
           nuls: f['Nuls'] || 0,
           ko: f['K.O'] || 0,
           photo: f['Photo du boxeur'] ? f['Photo du boxeur'][0]?.url : null,
-          enAttente: true
+          // Champs nécessaires pour préremplir le formulaire de renvoi
+          niveau: f['Niveau'] || '',
+          numeroLicence: f['Numéro de licence'] != null ? String(f['Numéro de licence']) : '',
+          photoLicence: f['Photo de la licence'] ? f['Photo de la licence'][0]?.url : null,
+          // enAttente reste vrai pour les refusés : les versions de l'app qui
+          // ne connaissent pas `refuse` les affichent ainsi grisées et inertes
+          // (et non comme des boxeurs validés modifiables).
+          enAttente: true,
+          refuse,
+          motifRefus: refuse ? (f['Motif du refus'] || '') : '',
         };
       });
     } catch (airtableError) {
@@ -507,6 +518,83 @@ exports.updateBoxeur = onRequest({
   }
 });
 
+// ===== CLOUD FUNCTION v2: resoumettreBoxeur =====
+// Le coach corrige une fiche refusée de « Boxeurs en attente » et la renvoie
+// en validation. On met à jour la même fiche (pas de doublon), on repasse le
+// statut à « En attente » et on efface le motif du refus.
+// Seules les fiches refusées appartenant au coach connecté sont modifiables.
+exports.resoumettreBoxeur = onRequest({
+  region: "europe-west9",
+  secrets: ["AIRTABLE_SECRET_KEY", "AIRTABLE_BASE_ID_SECURE"]
+}, async (req, res) => {
+  res.set("Access-Control-Allow-Origin", "*");
+  if (req.method === "OPTIONS") { res.set("Access-Control-Allow-Methods", "POST"); res.set("Access-Control-Allow-Headers", "Content-Type, Authorization"); return res.status(204).send(""); }
+  if (req.method !== "POST") return res.status(405).json({ error: "Méthode non autorisée" });
+  const authorizationHeader = req.headers.authorization;
+  if (!authorizationHeader || !authorizationHeader.startsWith("Bearer ")) return res.status(401).json({ error: "Non autorisé" });
+  try {
+    const decodedToken = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    const firebaseUID = decodedToken.uid;
+    const { boxeurId, nom, prenom, dateNaissance, sexe, categoriePoids, poids, niveau, numeroLicence, photoLicenceBase64, photoBoxeurBase64, victoires, defaites, nuls, ko } = req.body || {};
+    if (!boxeurId || typeof boxeurId !== "string") return res.status(400).json({ error: "boxeurId manquant" });
+
+    // Coach connecté → son identifiant Airtable
+    const coachDoc = await admin.firestore().doc(`coaches/${firebaseUID}`).get();
+    const airtableCoachId = coachDoc.exists ? coachDoc.data()?.airtableRecordId : null;
+    if (!airtableCoachId) return res.status(403).json({ error: "Coach introuvable" });
+
+    const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 }).base(process.env.AIRTABLE_BASE_ID_SECURE);
+
+    // La fiche doit exister, appartenir au coach connecté et être refusée
+    let existing;
+    try {
+      existing = await base("Boxeurs en attente").find(boxeurId);
+    } catch (findError) {
+      if (findError.statusCode === 404) return res.status(404).json({ error: "Fiche introuvable" });
+      throw findError;
+    }
+    const existingFields = existing.fields || {};
+    const coachIds = Array.isArray(existingFields["Liaison vers Coach"]) ? existingFields["Liaison vers Coach"] : [];
+    if (!coachIds.includes(airtableCoachId)) return res.status(403).json({ error: "Cette fiche n'appartient pas à ce coach" });
+    if (existingFields["Statut de validation"] !== "Refusé") return res.status(409).json({ error: "Seule une fiche refusée peut être renvoyée" });
+
+    // Photos : remplacées seulement si le coach en a choisi une nouvelle,
+    // sinon on n'envoie pas le champ et Airtable garde la photo existante.
+    const uploadPhoto = async (base64, dossier) => {
+      const bucket = admin.storage().bucket();
+      const fileName = `${dossier}/${firebaseUID}_${Date.now()}.jpg`;
+      const file = bucket.file(fileName);
+      await file.save(Buffer.from(base64, "base64"), { metadata: { contentType: "image/jpeg" } });
+      await file.makePublic();
+      return `https://storage.googleapis.com/${bucket.name}/${fileName}`;
+    };
+
+    const fields = {
+      "Nom": nom || "",
+      "Prénom": prenom || "",
+      "Date de naissance": dateNaissance ? (() => { const parts = dateNaissance.split('/'); if (parts.length === 3) return `${parts[2]}-${parts[1]}-${parts[0]}`; return dateNaissance; })() : "",
+      "Sexe": sexe || "",
+      "Catégorie de poids": categoriePoids || "",
+      "Poids": poids ? parseFloat(poids) : null,
+      "Niveau": niveau || "",
+      "Numéro de licence": numeroLicence ? parseInt(numeroLicence) : null,
+      "Victoires": victoires || 0,
+      "Défaites": defaites || 0,
+      "Nuls": nuls || 0,
+      "K.O": ko || 0,
+      "Statut de validation": "En attente",
+      "Motif du refus": "",
+    };
+    if (photoLicenceBase64) fields["Photo de la licence"] = [{ url: await uploadPhoto(photoLicenceBase64, "licences") }];
+    if (photoBoxeurBase64) fields["Photo du boxeur"] = [{ url: await uploadPhoto(photoBoxeurBase64, "boxeurs") }];
+
+    await base("Boxeurs en attente").update(boxeurId, fields);
+    return res.status(200).json({ success: true, id: boxeurId });
+  } catch (error) {
+    console.error("❌ Erreur resoumettreBoxeur:", error.response ? error.response.data : error.message);
+    return res.status(500).json({ error: "Erreur interne du serveur" });
+  }
+});
 
 // ===== CLOUD FUNCTION v2: addEvenement =====
 exports.addEvenement = onRequest({
