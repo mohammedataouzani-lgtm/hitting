@@ -66,9 +66,12 @@ async function getClubIdsPrisFirestore() {
 }
 
 // ===== Identité du coach côté serveur =====
-// L'identité vient UNIQUEMENT du jeton Firebase vérifié (decoded.email).
-// Jamais du corps de la requête, ni du document Firestore coaches/{uid} :
-// l'app peut écrire dans ce document.
+// L'identité vient du jeton Firebase vérifié : son e-mail (decoded.email),
+// et à défaut son uid. Jamais du corps de la requête.
+// Dans coaches/{uid}, seul airtableRecordId sert, et seulement en repli :
+// les règles Firestore (firestore.rules) interdisent à l'app de le modifier,
+// et comme il a pu l'être avant ces règles, la fiche visée doit en plus porter
+// le Firebase UID du jeton.
 
 const RECORD_ID_REGEX = /^rec[A-Za-z0-9]{14}$/;
 const estIdAirtable = (id) => typeof id === "string" && RECORD_ID_REGEX.test(id);
@@ -83,11 +86,49 @@ const creerBaseAirtable = () =>
   new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
     .base(process.env.AIRTABLE_BASE_ID_SECURE);
 
-// Vérifie le jeton et retrouve la fiche Coach Airtable correspondant à son e-mail.
+// Repli quand l'e-mail du jeton ne désigne aucune fiche Coach (adresse changée
+// dans Firebase Auth mais pas dans Airtable) : fiche coaches/{uid}.airtableRecordId,
+// acceptée seulement si elle porte le Firebase UID du jeton.
+// Retourne la fiche Airtable, ou null. Une erreur Firestore / Airtable remonte.
+async function retrouverCoachParUid(base, uid, emailJeton) {
+  const snap = await admin.firestore().doc(`coaches/${uid}`).get();
+  const airtableRecordId = snap.exists ? snap.get("airtableRecordId") : null;
+  if (!estIdAirtable(airtableRecordId)) return null;
+
+  let fiche;
+  try {
+    fiche = await base("Coach").find(airtableRecordId);
+  } catch (err) {
+    if (err.statusCode === 404) return null;
+    throw err;
+  }
+
+  const fields = fiche.fields || {};
+  if (fields["Firebase UID"] !== uid) {
+    logger.error(`❌ Repli par uid refusé : la fiche ${airtableRecordId} ne porte pas le Firebase UID ${uid}`, {
+      event: "COACH_REPLI_UID_REFUSE", uid, emailJeton, airtableRecordId,
+      firebaseUidFiche: fields["Firebase UID"] || "",
+    });
+    return null;
+  }
+
+  // Incohérence à corriger : l'e-mail Airtable doit redevenir celui du jeton
+  // (changerEmailCoach le fait, ou une correction à la main dans Airtable).
+  logger.error(`⚠️ Coach ${uid} reconnu par son uid : e-mail du jeton ${emailJeton}, e-mail Airtable ${fields.Email || "(vide)"}`, {
+    event: "COACH_EMAIL_DIVERGENT", uid, emailJeton,
+    emailAirtable: String(fields.Email || ""), airtableRecordId,
+  });
+  return fiche;
+}
+
+// Vérifie le jeton et retrouve la fiche Coach Airtable correspondant à son e-mail,
+// ou à défaut à son uid (voir retrouverCoachParUid).
 // En cas d'échec, envoie la réponse (401 / 403 / 500) et retourne null :
 // l'appelant doit alors simplement faire `return`.
-// Succès : { uid, email, coach } où coach = { id, fields } ou null quand
+// Succès : { uid, email, authTime, coach } où coach = { id, fields } ou null quand
 // ficheObligatoire = false et qu'aucune fiche n'existe.
+// `email` est celui de la fiche Coach quand elle est trouvée par le repli : les
+// appelants le comparent aux e-mails stockés dans Airtable (demandes, résultats).
 async function authentifierCoach(req, res, base, { ficheObligatoire = true } = {}) {
   const authorizationHeader = req.headers.authorization || "";
   if (!authorizationHeader.startsWith("Bearer ")) {
@@ -136,12 +177,30 @@ async function authentifierCoach(req, res, base, { ficheObligatoire = true } = {
     }
   }
 
+  let emailCoach = email;
+  if (!coach) {
+    try {
+      coach = await retrouverCoachParUid(base, uid, email);
+    } catch (err) {
+      console.error("❌ authentifierCoach: repli par uid impossible:", err.message);
+      res.status(500).json({ success: false, error: "Erreur interne du serveur" });
+      return null;
+    }
+    const emailFiche = coach ? String((coach.fields || {}).Email || "").trim().toLowerCase() : "";
+    if (emailFiche) emailCoach = emailFiche;
+  }
+
   if (!coach && ficheObligatoire) {
     res.status(403).json({ success: false, error: "Aucune fiche coach ne correspond à ce compte" });
     return null;
   }
 
-  return { uid, email, coach: coach ? { id: coach.id, fields: coach.fields || {} } : null };
+  return {
+    uid,
+    email: emailCoach,
+    authTime: decoded.auth_time || 0,
+    coach: coach ? { id: coach.id, fields: coach.fields || {} } : null,
+  };
 }
 
 // ===== CLOUD FUNCTION v2: getClubs =====
@@ -453,6 +512,147 @@ exports.deleteCoachAccount = onRequest({
   }
 });
 
+// ===== CLOUD FUNCTION v2: retrouverEmailOublie =====
+// « E-mail oublié » sur l'écran de connexion, sans compte connecté : prénom +
+// téléphone → identifiant de connexion masqué. Remplace la requête Firestore
+// que faisait l'app, interdite par les règles (lecture réservée au propriétaire).
+// Ne renvoie jamais l'adresse complète ni aucun autre champ.
+const masquerEmail = (email) => {
+  if (!email || !email.includes("@")) return "";
+  const [local, domaine] = email.split("@");
+  return `${local.slice(0, 3)}${"*".repeat(Math.max(local.length - 3, 2))}@${domaine}`;
+};
+
+exports.retrouverEmailOublie = onRequest({}, async (req, res) => {
+  res.set("Access-Control-Allow-Origin", "*");
+  res.set("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.set("Access-Control-Allow-Headers", "Content-Type");
+  if (req.method === "OPTIONS") return res.status(204).send("");
+  if (req.method !== "POST") return res.status(405).json({ success: false, error: "Méthode non autorisée" });
+
+  const prenom = typeof req.body?.prenom === "string" ? req.body.prenom.trim() : "";
+  const telephone = typeof req.body?.telephone === "string" ? req.body.telephone.trim() : "";
+  if (!prenom || !telephone || prenom.length > 100 || telephone.length > 30) {
+    return res.status(400).json({ success: false, error: "Prénom et téléphone requis" });
+  }
+
+  try {
+    // Même recherche que l'ancienne version de l'app (égalité exacte).
+    const snap = await admin.firestore().collection("coaches")
+      .where("firstName", "==", prenom)
+      .where("telephone", "==", telephone)
+      .limit(1)
+      .get();
+    if (snap.empty) return res.status(200).json({ success: true, trouve: false });
+
+    // L'identifiant de connexion est l'e-mail Firebase Auth ; celui du
+    // document Firestore peut être en retard sur lui.
+    const docCoach = snap.docs[0];
+    let email = "";
+    try {
+      email = (await admin.auth().getUser(docCoach.id)).email || "";
+    } catch (err) {
+      if (err.code !== "auth/user-not-found") throw err;
+    }
+    if (!email) email = docCoach.get("email") || "";
+    if (!email) return res.status(200).json({ success: true, trouve: false });
+
+    return res.status(200).json({ success: true, trouve: true, emailMasque: masquerEmail(email) });
+  } catch (error) {
+    console.error("❌ Erreur retrouverEmailOublie:", error.message);
+    return res.status(500).json({ success: false, error: "Erreur interne du serveur" });
+  }
+});
+
+// ===== CLOUD FUNCTION v2: changerEmailCoach =====
+// Change l'e-mail du coach à trois endroits : Firebase Auth, coaches/{uid}.email
+// et la fiche Coach Airtable. Remplace updateEmail + updateDoc côté app, dont la
+// seconde étape est interdite par les règles et laissait les adresses diverger.
+// Exige une connexion récente : l'app réauthentifie le coach avec son mot de
+// passe juste avant l'appel. Appelée avec l'adresse actuelle, elle resynchronise
+// Firestore et Airtable (cas d'un coach déjà divergent).
+// Changer l'e-mail Auth révoque les sessions : l'app doit se reconnecter avec la
+// nouvelle adresse après le succès.
+const EMAIL_REGEX = /^[^\s@"\\]+@[^\s@"\\]+\.[^\s@"\\]+$/;
+const DELAI_REAUTH_SECONDES = 5 * 60;
+
+exports.changerEmailCoach = onRequest({
+  secrets: ["AIRTABLE_SECRET_KEY", "AIRTABLE_BASE_ID_SECURE"]
+}, async (req, res) => {
+  res.set("Access-Control-Allow-Origin", "*");
+  res.set("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  if (req.method === "OPTIONS") return res.status(204).send("");
+  if (req.method !== "POST") return res.status(405).json({ success: false, error: "Méthode non autorisée" });
+
+  try {
+    const base = creerBaseAirtable();
+    // ficheObligatoire: false : un coach sans fiche Airtable (synchro échouée)
+    // peut quand même changer son adresse de connexion.
+    const auth = await authentifierCoach(req, res, base, { ficheObligatoire: false });
+    if (!auth) return;
+    const { uid } = auth;
+
+    if (Date.now() / 1000 - auth.authTime > DELAI_REAUTH_SECONDES) {
+      return res.status(401).json({ success: false, code: "REAUTH_REQUISE", error: "Reconnectez-vous avant de changer d'e-mail" });
+    }
+
+    const nouvelEmail = String(req.body?.nouvelEmail || "").trim().toLowerCase();
+    if (nouvelEmail.length > 254 || !EMAIL_REGEX.test(nouvelEmail)) {
+      return res.status(400).json({ success: false, error: "Adresse e-mail invalide" });
+    }
+
+    const utilisateur = await admin.auth().getUser(uid);
+    const ancienEmail = String(utilisateur.email || "").trim().toLowerCase();
+    const ancienEmailVerifie = !!utilisateur.emailVerified;
+    const authAChanger = nouvelEmail !== ancienEmail;
+
+    // 1. Firebase Auth : l'étape qui échoue le plus souvent (adresse déjà prise),
+    //    donc la première, avant d'avoir touché au reste.
+    if (authAChanger) {
+      try {
+        await admin.auth().updateUser(uid, { email: nouvelEmail, emailVerified: false });
+      } catch (err) {
+        if (err.code === "auth/email-already-exists") {
+          return res.status(409).json({ success: false, code: "EMAIL_DEJA_UTILISE", error: "Cette adresse est déjà utilisée par un autre compte" });
+        }
+        if (err.code === "auth/invalid-email") {
+          return res.status(400).json({ success: false, error: "Adresse e-mail invalide" });
+        }
+        throw err;
+      }
+    }
+
+    // 2 et 3. Firestore puis Airtable. En cas d'échec, on remet l'ancienne
+    //    adresse dans Auth pour ne pas créer de divergence.
+    const coachRef = admin.firestore().doc(`coaches/${uid}`);
+    const ancienDoc = await coachRef.get();
+    const ancienEmailFirestore = ancienDoc.exists ? (ancienDoc.get("email") || "") : null;
+    try {
+      if (ancienDoc.exists) await coachRef.update({ email: nouvelEmail });
+      if (auth.coach) await base("Coach").update(auth.coach.id, { Email: nouvelEmail });
+    } catch (err) {
+      console.error("❌ changerEmailCoach: synchro Firestore / Airtable impossible:", err.message);
+      try {
+        if (ancienDoc.exists) await coachRef.update({ email: ancienEmailFirestore });
+        if (authAChanger) await admin.auth().updateUser(uid, { email: ancienEmail, emailVerified: ancienEmailVerifie });
+      } catch (rollbackError) {
+        logger.error(`❌ Changement d'e-mail de ${uid} à moitié fait (${ancienEmail} → ${nouvelEmail}), retour arrière impossible`, {
+          event: "COACH_EMAIL_DIVERGENT", uid, ancienEmail, nouvelEmail,
+          erreur: err.message, erreurRetour: rollbackError.message,
+        });
+      }
+      return res.status(502).json({ success: false, error: "Le changement d'e-mail n'a pas pu être enregistré. Réessayez." });
+    }
+
+    logger.info(`✅ E-mail du coach ${uid} changé`, { event: "COACH_EMAIL_CHANGE", uid, ancienEmail, nouvelEmail });
+    return res.status(200).json({ success: true, email: nouvelEmail, reconnexionRequise: authAChanger });
+  } catch (error) {
+    console.error("❌ Erreur changerEmailCoach:", error.message);
+    return res.status(500).json({ success: false, error: "Erreur interne du serveur" });
+  }
+});
+
 // ===== CLOUD FUNCTION v2: getBoxeurs =====
 exports.getBoxeurs = onRequest({
   secrets: ["AIRTABLE_SECRET_KEY", "AIRTABLE_BASE_ID_SECURE"]
@@ -462,14 +662,14 @@ exports.getBoxeurs = onRequest({
   res.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') { res.status(204).send(''); return; }
   try {
-    const authHeader = req.headers['authorization'] || '';
-    if (!authHeader.startsWith('Bearer ')) return res.status(401).json({ success: false, error: 'Token manquant' });
-    const token = authHeader.split('Bearer ')[1].trim();
-    const decoded = await admin.auth().verifyIdToken(token);
-    const uid = decoded.uid;
-    const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
-    if (!coachDoc.exists) return res.status(404).json({ success: false, error: 'Coach introuvable' });
-    const coachEmail = coachDoc.data().email;
+    const auth = await authentifierCoach(req, res, creerBaseAirtable());
+    if (!auth) return;
+    const coachId = auth.coach.id;
+    // Préfiltre par e-mail (ARRAYJOIN d'un lien renvoie les e-mails des coachs),
+    // puis contrôle exact sur l'ID de la fiche Coach : FIND seul accepterait
+    // aussi « ba@club.fr » pour « a@club.fr ».
+    const emailFormule = echapperFormule(auth.email);
+    const estAuCoach = (champ) => (record) => ((record.fields || {})[champ] || []).includes(coachId);
     const apiKey = process.env.AIRTABLE_SECRET_KEY;
     const baseId = process.env.AIRTABLE_BASE_ID_SECURE;
 
@@ -484,7 +684,9 @@ exports.getBoxeurs = onRequest({
       const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 }).base(process.env.AIRTABLE_BASE_ID_SECURE);
 
       // Boxeurs validés
-      const records = await base('Boxeurs').select({ filterByFormula: `FIND("${coachEmail}", ARRAYJOIN({Coach}))` }).all();
+      const records = (await base('Boxeurs').select({
+        filterByFormula: `FIND("${emailFormule}", LOWER(ARRAYJOIN({Coach})))`,
+      }).all()).filter(estAuCoach('Coach'));
       boxeurs = records.map(record => {
         const f = record.fields || {};
         return { id: record.id, nom: f['Nom du boxeur'] || '', prenom: f['Prénom'] || '', sexe: f['Sexe'] || '', poids: f['Poids'] || 0, categoriePoids: f['Catégorie de poids'] || '', categorie: f['Catégorie'] || '', dateNaissance: f['Date de naissance'] || '', vic: f['Victoires '] || 0, def: f['Défaites '] || 0, nuls: f['Nuls '] || 0, ko: f['KO '] || 0, photo: f['Photo du boxeur'] ? f['Photo du boxeur'][0]?.url : null, enAttente: false };
@@ -512,9 +714,9 @@ exports.getBoxeurs = onRequest({
 
       // Boxeurs en attente de validation ou refusés : les refusés restent
       // visibles pour que le coach puisse corriger et renvoyer sa demande.
-      const recordsEnAttente = await base('Boxeurs en attente').select({
-        filterByFormula: `AND(FIND("${coachEmail}", ARRAYJOIN({Liaison vers Coach})), OR({Statut de validation} = "En attente", {Statut de validation} = "Refusé"))`
-      }).all();
+      const recordsEnAttente = (await base('Boxeurs en attente').select({
+        filterByFormula: `AND(FIND("${emailFormule}", LOWER(ARRAYJOIN({Liaison vers Coach}))), OR({Statut de validation} = "En attente", {Statut de validation} = "Refusé"))`
+      }).all()).filter(estAuCoach('Liaison vers Coach'));
       boxeursEnAttente = recordsEnAttente.map(record => {
         const f = record.fields || {};
         const refuse = f['Statut de validation'] === 'Refusé';

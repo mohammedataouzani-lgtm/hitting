@@ -16,6 +16,12 @@ const TOKENS = {
   "tok-alice": { uid: "uidAlice", email: "alice@club.fr" },
   "tok-bob": { uid: "uidBob", email: "bob@club.fr" },
   "tok-orphan": { uid: "uidOrphan", email: "orphan@club.fr" },
+  // E-mail changé dans Firebase Auth mais pas dans Airtable
+  "tok-alice-nouvelle": { uid: "uidAlice", email: "alice.nouvelle@club.fr" },
+  "tok-bob-nouveau": { uid: "uidBob", email: "bob.nouveau@club.fr" },
+  // Réauthentifiés à l'instant (auth_time récent)
+  "tok-alice-recent": { uid: "uidAlice", email: "alice@club.fr", auth_time: Math.floor(Date.now() / 1000) },
+  "tok-orphan-recent": { uid: "uidOrphan", email: "orphan@club.fr", auth_time: Math.floor(Date.now() / 1000) },
 };
 const ID = (n) => "rec" + String(n).padStart(14, "0");
 const COACH_ALICE = ID(1), COACH_BOB = ID(2);
@@ -23,8 +29,18 @@ const CLUB_ALICE = ID(10), CLUB_PIRATE = ID(11);
 const BOX_ALICE = ID(20), BOX_BOB = ID(21);
 const DEMANDE = ID(30), RESULTAT = ID(40), MATCH = ID(50), ATTENTE_ALICE = ID(60);
 
-let tables;
+// Document coach piégé, servi pour tout chemin absent de firestoreDocs :
+// e-mail, fiche Airtable et club d'un autre coach.
+const DOC_PIEGE = { email: "victime@club.fr", airtableRecordId: COACH_BOB, clubId: CLUB_PIRATE };
+let tables, firestoreDocs, authUsers, echecUpdateAirtable;
 function resetTables() {
+  firestoreDocs = {};
+  authUsers = {
+    uidAlice: { email: "alice@club.fr", emailVerified: true },
+    uidBob: { email: "bob@club.fr", emailVerified: true },
+    uidOrphan: { email: "orphan@club.fr", emailVerified: false },
+  };
+  echecUpdateAirtable = false;
   tables = {
     Coach: [
       { id: COACH_ALICE, fields: { Email: "Alice@Club.fr", "Firebase UID": "uidAlice", Club: [CLUB_ALICE] } },
@@ -79,7 +95,10 @@ function fakeBase(tableName) {
       return r;
     },
     create: async (fields) => { calls.push({ op: "create", table: tableName, fields }); return { id: ID(99) }; },
-    update: async (id, fields) => { calls.push({ op: "update", table: tableName, id, fields }); return { id }; },
+    update: async (id, fields) => {
+      if (echecUpdateAirtable) throw new Error("Airtable indisponible");
+      calls.push({ op: "update", table: tableName, id, fields }); return { id };
+    },
     destroy: async (id) => { calls.push({ op: "destroy", table: tableName, id }); return { id }; },
   };
 }
@@ -89,7 +108,7 @@ const mocks = {
   "firebase-functions/v2/firestore": { onDocumentCreated: (o, h) => h },
   "firebase-functions/v2": { setGlobalOptions: () => {} },
   "firebase-functions/v2/scheduler": { onSchedule: (o, h) => h },
-  "firebase-functions": { logger: { error: (...a) => calls.push({ op: "log", a }) } },
+  "firebase-functions": { logger: { error: (...a) => calls.push({ op: "log", a }), info: () => {} } },
   nodemailer: { createTransport: () => ({}) },
   axios: {
     post: async (url, body) => { calls.push({ op: "axios.post", url, body }); return { data: { id: ID(98) } }; },
@@ -103,14 +122,42 @@ const mocks = {
     auth: () => ({
       verifyIdToken: async (t) => { if (!TOKENS[t]) throw new Error("bad token"); return TOKENS[t]; },
       deleteUser: async (uid) => calls.push({ op: "deleteUser", uid }),
+      getUser: async (uid) => {
+        if (!authUsers[uid]) { const e = new Error("no user"); e.code = "auth/user-not-found"; throw e; }
+        return { uid, ...authUsers[uid] };
+      },
+      updateUser: async (uid, props) => {
+        if (props.email && Object.entries(authUsers).some(([u, x]) => u !== uid && x.email === props.email)) {
+          const e = new Error("exists"); e.code = "auth/email-already-exists"; throw e;
+        }
+        calls.push({ op: "updateUser", uid, props });
+        Object.assign(authUsers[uid], props);
+      },
     }),
-    // Document coach piégé : e-mail, fiche Airtable et club d'un autre coach.
     firestore: Object.assign(() => ({
-      doc: (p) => ({
-        get: async () => ({ exists: true, data: () => ({ email: "victime@club.fr", airtableRecordId: COACH_BOB, clubId: CLUB_PIRATE }) }),
-        delete: async () => calls.push({ op: "fs.delete", p }),
-      }),
-      collection: () => ({ where: () => ({ limit: () => ({ get: async () => ({ empty: true }) }) }) }),
+      doc: (p) => {
+        const data = () => (p in firestoreDocs ? firestoreDocs[p] : DOC_PIEGE);
+        return {
+          get: async () => { const d = data(); return { exists: !!d, data: () => d, get: (k) => (d ? d[k] : undefined) }; },
+          update: async (v) => { calls.push({ op: "fs.update", p, v }); },
+          delete: async () => calls.push({ op: "fs.delete", p }),
+        };
+      },
+      collection: (nom) => {
+        const filtres = [];
+        const q = {
+          where: (champ, op, valeur) => { filtres.push([champ, valeur]); return q; },
+          limit: () => q,
+          select: () => q,
+          get: async () => {
+            const docs = Object.entries(firestoreDocs)
+              .filter(([chemin, d]) => chemin.startsWith(`${nom}/`) && d && filtres.every(([c, v]) => d[c] === v))
+              .map(([chemin, d]) => ({ id: chemin.slice(nom.length + 1), data: () => d, get: (k) => d[k] }));
+            return { empty: docs.length === 0, docs, forEach: (f) => docs.forEach(f) };
+          },
+        };
+        return q;
+      },
     }), { FieldValue: {}, Timestamp: {} }),
     storage: () => ({ bucket: () => ({ name: "b", file: () => ({ save: async () => {}, makePublic: async () => {} }) }) }),
   },
@@ -303,6 +350,122 @@ async function test(name, f) {
     assert.strictEqual(r.statusCode, 200);
     assert.ok(calls.some((c) => c.op === "deleteUser" && c.uid === "uidOrphan"));
     assert.ok(!calls.some((c) => c.op === "destroy"));
+  });
+
+  // --- Repli par uid (e-mail divergent entre Firebase Auth et Airtable) ---
+  const logue = (evenement) => calls.some((c) => c.op === "log" && c.a[1] && c.a[1].event === evenement);
+  await test("repli : e-mail Auth changé, fiche retrouvée par airtableRecordId → 200 + log", async () => {
+    firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr", airtableRecordId: COACH_ALICE };
+    const r = await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.deepStrictEqual(calls.find((c) => c.op === "create").fields["Liaison vers Coach"], [COACH_ALICE]);
+    assert.ok(logue("COACH_EMAIL_DIVERGENT"));
+  });
+  await test("repli : l'e-mail utilisé ensuite est celui de la fiche (Bob répond à sa demande)", async () => {
+    firestoreDocs["coaches/uidBob"] = { airtableRecordId: COACH_BOB };
+    const r = await call("updateDemandeMatch", "tok-bob-nouveau", { demandeId: DEMANDE, statut: "Accepté" });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+  });
+  await test("repli : airtableRecordId vers la fiche d'un autre coach → 403 + log", async () => {
+    // Document piégé par défaut : airtableRecordId = fiche de Bob, Firebase UID uidBob
+    const r = await call("addBoxeurEnAttente", "tok-orphan", { nom: "X" });
+    assert.strictEqual(r.statusCode, 403);
+    assert.ok(logue("COACH_REPLI_UID_REFUSE"));
+    assert.ok(!calls.some((c) => c.op === "create"));
+  });
+  await test("repli : fiche sans Firebase UID → 403", async () => {
+    delete tables.Coach[0].fields["Firebase UID"];
+    firestoreDocs["coaches/uidAlice"] = { airtableRecordId: COACH_ALICE };
+    assert.strictEqual((await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" })).statusCode, 403);
+  });
+  await test("repli : airtableRecordId absent ou fiche supprimée → 403", async () => {
+    firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr" };
+    assert.strictEqual((await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" })).statusCode, 403);
+    firestoreDocs["coaches/uidAlice"] = { airtableRecordId: ID(555) };
+    assert.strictEqual((await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" })).statusCode, 403);
+  });
+
+  // --- getBoxeurs ---
+  const idsRenvoyes = (r) => r.body.boxeurs.map((b) => b.id).sort();
+  await test("getBoxeurs : seulement les boxeurs liés à la fiche du coach (préfiltre FIND ignoré)", async () => {
+    tables["Boxeurs en attente"].push({ id: ID(61), fields: { "Liaison vers Coach": [COACH_BOB] } });
+    const r = await call("getBoxeurs", "tok-alice");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.deepStrictEqual(idsRenvoyes(r), [BOX_ALICE, ATTENTE_ALICE].sort());
+  });
+  await test("getBoxeurs : document Firestore piégé ignoré, sans fiche → 403", async () => {
+    assert.strictEqual((await call("getBoxeurs", "tok-orphan")).statusCode, 403);
+  });
+  await test("getBoxeurs : e-mail divergent → boxeurs retrouvés par le repli", async () => {
+    firestoreDocs["coaches/uidAlice"] = { airtableRecordId: COACH_ALICE };
+    const r = await call("getBoxeurs", "tok-alice-nouvelle");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.deepStrictEqual(idsRenvoyes(r), [BOX_ALICE, ATTENTE_ALICE].sort());
+  });
+
+  // --- retrouverEmailOublie ---
+  await test("retrouverEmailOublie : renvoie l'e-mail Auth masqué, rien d'autre", async () => {
+    firestoreDocs["coaches/uidAlice"] = { firstName: "Alice", telephone: "0600000000", email: "ancienne@club.fr" };
+    const r = await call("retrouverEmailOublie", null, { prenom: " Alice ", telephone: "0600000000" });
+    assert.deepStrictEqual(r.body, { success: true, trouve: true, emailMasque: "ali**@club.fr" });
+  });
+  await test("retrouverEmailOublie : aucune correspondance → trouve: false", async () => {
+    const r = await call("retrouverEmailOublie", null, { prenom: "Alice", telephone: "0699999999" });
+    assert.deepStrictEqual(r.body, { success: true, trouve: false });
+  });
+  await test("retrouverEmailOublie : champ manquant → 400", async () => {
+    assert.strictEqual((await call("retrouverEmailOublie", null, { prenom: "Alice" })).statusCode, 400);
+  });
+
+  // --- changerEmailCoach ---
+  const opsChangement = () => calls.filter((c) => ["updateUser", "fs.update", "update"].includes(c.op));
+  await test("changerEmailCoach : connexion trop ancienne → 401, rien modifié", async () => {
+    const r = await call("changerEmailCoach", "tok-alice", { nouvelEmail: "alice2@club.fr" });
+    assert.strictEqual(r.statusCode, 401);
+    assert.strictEqual(r.body.code, "REAUTH_REQUISE");
+    assert.deepStrictEqual(opsChangement(), []);
+  });
+  await test("changerEmailCoach : Auth, Firestore et Airtable mis à jour", async () => {
+    firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr", airtableRecordId: COACH_ALICE };
+    const r = await call("changerEmailCoach", "tok-alice-recent", { nouvelEmail: " Alice2@Club.fr " });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.strictEqual(r.body.reconnexionRequise, true);
+    assert.ok(calls.some((c) => c.op === "updateUser" && c.props.email === "alice2@club.fr"));
+    assert.ok(calls.some((c) => c.op === "fs.update" && c.p === "coaches/uidAlice" && c.v.email === "alice2@club.fr"));
+    assert.ok(calls.some((c) => c.op === "update" && c.table === "Coach" && c.id === COACH_ALICE && c.fields.Email === "alice2@club.fr"));
+  });
+  await test("changerEmailCoach : adresse d'un autre compte → 409, rien modifié", async () => {
+    const r = await call("changerEmailCoach", "tok-alice-recent", { nouvelEmail: "bob@club.fr" });
+    assert.strictEqual(r.statusCode, 409);
+    assert.deepStrictEqual(opsChangement(), []);
+  });
+  await test("changerEmailCoach : adresse invalide → 400", async () => {
+    assert.strictEqual((await call("changerEmailCoach", "tok-alice-recent", { nouvelEmail: 'x"@y' })).statusCode, 400);
+  });
+  await test("changerEmailCoach : échec Airtable → ancienne adresse remise dans Auth et Firestore", async () => {
+    firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr", airtableRecordId: COACH_ALICE };
+    echecUpdateAirtable = true;
+    const r = await call("changerEmailCoach", "tok-alice-recent", { nouvelEmail: "alice2@club.fr" });
+    assert.strictEqual(r.statusCode, 502);
+    assert.strictEqual(authUsers.uidAlice.email, "alice@club.fr");
+    assert.strictEqual(authUsers.uidAlice.emailVerified, true);
+    const ecrituresFs = calls.filter((c) => c.op === "fs.update").map((c) => c.v.email);
+    assert.deepStrictEqual(ecrituresFs, ["alice2@club.fr", "alice@club.fr"]);
+  });
+  await test("changerEmailCoach : même adresse → resynchronise Firestore et Airtable sans toucher à Auth", async () => {
+    firestoreDocs["coaches/uidAlice"] = { email: "vieille@club.fr", airtableRecordId: COACH_ALICE };
+    tables.Coach[0].fields.Email = "vieille@club.fr";
+    const r = await call("changerEmailCoach", "tok-alice-recent", { nouvelEmail: "alice@club.fr" });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.strictEqual(r.body.reconnexionRequise, false);
+    assert.ok(!calls.some((c) => c.op === "updateUser"));
+    assert.ok(calls.some((c) => c.op === "update" && c.id === COACH_ALICE && c.fields.Email === "alice@club.fr"));
+  });
+  await test("changerEmailCoach : coach sans fiche Airtable → Auth et Firestore seulement", async () => {
+    firestoreDocs["coaches/uidOrphan"] = { email: "orphan@club.fr" };
+    const r = await call("changerEmailCoach", "tok-orphan-recent", { nouvelEmail: "orphan2@club.fr" });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.ok(!calls.some((c) => c.op === "update"));
   });
 
   console.log(results.join("\n"));
