@@ -65,6 +65,85 @@ async function getClubIdsPrisFirestore() {
   return ids;
 }
 
+// ===== Identité du coach côté serveur =====
+// L'identité vient UNIQUEMENT du jeton Firebase vérifié (decoded.email).
+// Jamais du corps de la requête, ni du document Firestore coaches/{uid} :
+// l'app peut écrire dans ce document.
+
+const RECORD_ID_REGEX = /^rec[A-Za-z0-9]{14}$/;
+const estIdAirtable = (id) => typeof id === "string" && RECORD_ID_REGEX.test(id);
+
+// Échappe une valeur avant de l'insérer entre guillemets dans une formule Airtable.
+const echapperFormule = (valeur) => String(valeur).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+
+// Premier élément d'un champ lookup (tableau) ou valeur simple, en minuscules.
+const emailDeChamp = (val) => String((Array.isArray(val) ? val[0] : val) || "").trim().toLowerCase();
+
+const creerBaseAirtable = () =>
+  new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
+    .base(process.env.AIRTABLE_BASE_ID_SECURE);
+
+// Vérifie le jeton et retrouve la fiche Coach Airtable correspondant à son e-mail.
+// En cas d'échec, envoie la réponse (401 / 403 / 500) et retourne null :
+// l'appelant doit alors simplement faire `return`.
+// Succès : { uid, email, coach } où coach = { id, fields } ou null quand
+// ficheObligatoire = false et qu'aucune fiche n'existe.
+async function authentifierCoach(req, res, base, { ficheObligatoire = true } = {}) {
+  const authorizationHeader = req.headers.authorization || "";
+  if (!authorizationHeader.startsWith("Bearer ")) {
+    res.status(401).json({ success: false, error: "Non autorisé" });
+    return null;
+  }
+
+  let decoded;
+  try {
+    decoded = await admin.auth().verifyIdToken(authorizationHeader.slice("Bearer ".length).trim());
+  } catch (err) {
+    res.status(401).json({ success: false, error: "Jeton invalide ou expiré" });
+    return null;
+  }
+
+  const uid = decoded.uid;
+  const email = String(decoded.email || "").trim().toLowerCase();
+  if (!email) {
+    res.status(403).json({ success: false, error: "Aucun e-mail associé à ce compte" });
+    return null;
+  }
+
+  let records;
+  try {
+    records = await base("Coach").select({
+      filterByFormula: `LOWER(TRIM({Email})) = "${echapperFormule(email)}"`,
+      maxRecords: 10,
+    }).all();
+  } catch (err) {
+    console.error("❌ authentifierCoach: lecture Airtable impossible:", err.message);
+    res.status(500).json({ success: false, error: "Erreur interne du serveur" });
+    return null;
+  }
+
+  // Plusieurs fiches pour le même e-mail : on ne retient que celle qui porte
+  // le Firebase UID du jeton. Sans elle, on refuse plutôt que de deviner.
+  let coach = null;
+  if (records.length === 1) {
+    coach = records[0];
+  } else if (records.length > 1) {
+    coach = records.find((r) => (r.fields || {})["Firebase UID"] === uid) || null;
+    if (!coach) {
+      logger.error(`❌ ${records.length} fiches Coach pour ${email}, aucune avec le Firebase UID ${uid}`, {
+        event: "COACH_FICHES_MULTIPLES", uid, email, ids: records.map((r) => r.id),
+      });
+    }
+  }
+
+  if (!coach && ficheObligatoire) {
+    res.status(403).json({ success: false, error: "Aucune fiche coach ne correspond à ce compte" });
+    return null;
+  }
+
+  return { uid, email, coach: coach ? { id: coach.id, fields: coach.fields || {} } : null };
+}
+
 // ===== CLOUD FUNCTION v2: getClubs =====
 exports.getClubs = onRequest({
   secrets: ["AIRTABLE_SECRET_KEY", "AIRTABLE_BASE_ID_SECURE"]
@@ -262,19 +341,21 @@ exports.addBoxeurEnAttente = onRequest({
 }, async (req, res) => {
   res.set("Access-Control-Allow-Origin", "*");
   if (req.method === "OPTIONS") { res.set("Access-Control-Allow-Methods", "POST"); res.set("Access-Control-Allow-Headers", "Content-Type, Authorization"); return res.status(204).send(""); }
-  const authorizationHeader = req.headers.authorization;
-  if (!authorizationHeader || !authorizationHeader.startsWith("Bearer ")) return res.status(401).json({ error: "Non autorisé" });
   try {
-    const decodedToken = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
-    const firebaseUID = decodedToken.uid;
-    const { nom, prenom, dateNaissance, sexe, categoriePoids, poids, niveau, numeroLicence, clubId, photoLicenceBase64, photoBoxeurBase64, victoires, defaites, nuls, ko } = req.body;
-    const coachDoc = await admin.firestore().doc(`coaches/${firebaseUID}`).get();
-    const airtableCoachId = coachDoc.exists ? coachDoc.data()?.airtableRecordId : null;
+    const base = creerBaseAirtable();
+    // 403 si aucune fiche Coach : on ne crée plus de boxeur orphelin.
+    const auth = await authentifierCoach(req, res, base);
+    if (!auth) return;
+    const firebaseUID = auth.uid;
+    const airtableCoachId = auth.coach.id;
+    // Club tiré de la fiche du coach ; le clubId éventuellement envoyé par l'app est ignoré.
+    const clubsCoach = Array.isArray(auth.coach.fields["Club"]) ? auth.coach.fields["Club"] : [];
+    const clubId = clubsCoach[0] || null;
+    const { nom, prenom, dateNaissance, sexe, categoriePoids, poids, niveau, numeroLicence, photoLicenceBase64, photoBoxeurBase64, victoires, defaites, nuls, ko } = req.body || {};
     let photoUrl = null;
     if (photoLicenceBase64) { try { const bucket = admin.storage().bucket(); const fileName = `licences/${firebaseUID}_${Date.now()}.jpg`; const file = bucket.file(fileName); await file.save(Buffer.from(photoLicenceBase64, 'base64'), { metadata: { contentType: 'image/jpeg' } }); await file.makePublic(); photoUrl = `https://storage.googleapis.com/${bucket.name}/${fileName}`; } catch (photoError) { console.error('❌ Erreur upload photo:', photoError.message); } }
     let photoBoxeurUrl = null;
     if (photoBoxeurBase64) { try { const bucket = admin.storage().bucket(); const fileName = `boxeurs/${firebaseUID}_${Date.now()}.jpg`; const file = bucket.file(fileName); await file.save(Buffer.from(photoBoxeurBase64, 'base64'), { metadata: { contentType: 'image/jpeg' } }); await file.makePublic(); photoBoxeurUrl = `https://storage.googleapis.com/${bucket.name}/${fileName}`; } catch (photoError) { console.error('❌ Erreur upload photo du boxeur:', photoError.message); } }
-    const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 }).base(process.env.AIRTABLE_BASE_ID_SECURE);
    const record = await base("Boxeurs en attente").create({
   "Nom": nom || "",
   "Prénom": prenom || "",
@@ -285,7 +366,7 @@ exports.addBoxeurEnAttente = onRequest({
   "Niveau": niveau || "",
   "Numéro de licence": numeroLicence ? parseInt(numeroLicence) : null,
   "Liaison vers Club": clubId ? [clubId] : [],
-  "Liaison vers Coach": airtableCoachId ? [airtableCoachId] : [],
+  "Liaison vers Coach": [airtableCoachId],
   "Photo de la licence": photoUrl ? [{ url: photoUrl }] : [],
   "Photo du boxeur": photoBoxeurUrl ? [{ url: photoBoxeurUrl }] : [],
   "Victoires": victoires || 0,
@@ -341,22 +422,26 @@ exports.deleteCoachAccount = onRequest({
   res.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') { res.status(204).send(''); return; }
   try {
-    const authHeader = req.headers['authorization'] || '';
-    if (!authHeader.startsWith('Bearer ')) return res.status(401).json({ success: false, error: 'Token manquant' });
-    const token = authHeader.split('Bearer ')[1].trim();
-    const decoded = await admin.auth().verifyIdToken(token);
-    const uid = decoded.uid;
-    const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
-    if (!coachDoc.exists) return res.status(404).json({ success: false, error: 'Coach introuvable' });
-    const apiKey = process.env.AIRTABLE_SECRET_KEY;
-    const baseId = process.env.AIRTABLE_BASE_ID_SECURE;
-    const airtableCoachId = coachDoc.data().airtableRecordId;
+    const base = creerBaseAirtable();
+    // ficheObligatoire: false : un coach sans fiche Airtable (synchro échouée)
+    // doit quand même pouvoir supprimer son compte Firebase.
+    const auth = await authentifierCoach(req, res, base, { ficheObligatoire: false });
+    if (!auth) return;
+    const uid = auth.uid;
+    // Identifiant Airtable tiré de la fiche retrouvée par l'e-mail du jeton,
+    // jamais de coaches/{uid}.airtableRecordId (modifiable par l'app).
+    const airtableCoachId = auth.coach ? auth.coach.id : null;
     if (airtableCoachId) {
       try {
-        const boxeursResponse = await axios.get(`https://api.airtable.com/v0/${baseId}/Boxeurs%20en%20attente`, { headers: { Authorization: `Bearer ${apiKey}` }, params: { filterByFormula: `FIND("${airtableCoachId}", ARRAYJOIN({Liaison vers Coach}))` }, timeout: 10000 });
-        const boxeurs = boxeursResponse.data.records || [];
-        for (const boxeur of boxeurs) { await axios.delete(`https://api.airtable.com/v0/${baseId}/Boxeurs%20en%20attente/${boxeur.id}`, { headers: { Authorization: `Bearer ${apiKey}` }, timeout: 10000 }); }
-        await axios.delete(`https://api.airtable.com/v0/${baseId}/Coach/${airtableCoachId}`, { headers: { Authorization: `Bearer ${apiKey}` }, timeout: 10000 });
+        // Préfiltre par e-mail, puis contrôle exact sur l'ID de la fiche liée :
+        // ARRAYJOIN d'un champ lien renvoie les e-mails, pas les IDs.
+        const candidats = await base("Boxeurs en attente").select({
+          filterByFormula: `FIND("${echapperFormule(auth.email)}", LOWER(ARRAYJOIN({Liaison vers Coach})))`,
+          fields: ["Liaison vers Coach"],
+        }).all();
+        const boxeurs = candidats.filter((r) => ((r.fields || {})["Liaison vers Coach"] || []).includes(airtableCoachId));
+        for (const boxeur of boxeurs) { await base("Boxeurs en attente").destroy(boxeur.id); }
+        await base("Coach").destroy(airtableCoachId);
       } catch (airtableError) { console.error('❌ Erreur suppression Airtable:', airtableError.message); }
     }
     await admin.firestore().doc(`coaches/${uid}`).delete();
@@ -491,13 +576,26 @@ exports.updateBoxeur = onRequest({
 }, async (req, res) => {
   res.set("Access-Control-Allow-Origin", "*");
   if (req.method === "OPTIONS") { res.set("Access-Control-Allow-Methods", "POST"); res.set("Access-Control-Allow-Headers", "Content-Type, Authorization"); return res.status(204).send(""); }
-  const authorizationHeader = req.headers.authorization;
-  if (!authorizationHeader || !authorizationHeader.startsWith("Bearer ")) return res.status(401).json({ error: "Non autorisé" });
   try {
-    const decodedToken = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
-    const firebaseUID = decodedToken.uid;
-    const { boxeurId, nom, prenom, victoires, defaites, nuls, ko, photoBoxeurBase64 } = req.body;
-    if (!boxeurId) return res.status(400).json({ error: "boxeurId manquant" });
+    const base = creerBaseAirtable();
+    const auth = await authentifierCoach(req, res, base);
+    if (!auth) return;
+    const firebaseUID = auth.uid;
+    const { boxeurId, nom, prenom, victoires, defaites, nuls, ko, photoBoxeurBase64 } = req.body || {};
+    if (!estIdAirtable(boxeurId)) return res.status(400).json({ error: "boxeurId manquant ou invalide" });
+
+    // Le boxeur doit être lié au coach connecté (lien Boxeurs.Coach, celui
+    // qu'utilise getBoxeurs pour afficher la liste). Vérifié avant tout envoi de photo.
+    let boxeurRecord;
+    try {
+      boxeurRecord = await base("Boxeurs").find(boxeurId);
+    } catch (findError) {
+      if (findError.statusCode === 404) return res.status(404).json({ error: "Boxeur introuvable" });
+      throw findError;
+    }
+    const coachsDuBoxeur = Array.isArray((boxeurRecord.fields || {})["Coach"]) ? boxeurRecord.fields["Coach"] : [];
+    if (!coachsDuBoxeur.includes(auth.coach.id)) return res.status(403).json({ error: "Ce boxeur n'appartient pas à ce coach" });
+
     let photoBoxeurUrl = null;
     if (photoBoxeurBase64) { try { const bucket = admin.storage().bucket(); const fileName = `boxeurs/${firebaseUID}_${Date.now()}.jpg`; const file = bucket.file(fileName); await file.save(Buffer.from(photoBoxeurBase64, 'base64'), { metadata: { contentType: 'image/jpeg' } }); await file.makePublic(); photoBoxeurUrl = `https://storage.googleapis.com/${bucket.name}/${fileName}`; } catch (photoError) { console.error('❌ Erreur upload photo boxeur:', photoError.message); } }
     const fields = {};
@@ -970,31 +1068,119 @@ exports.addDemandeMatch = onRequest({
     return res.status(204).send("");
   }
 
-  const authorizationHeader = req.headers.authorization;
-  if (!authorizationHeader || !authorizationHeader.startsWith("Bearer ")) {
-    return res.status(401).json({ error: "Non autorisé" });
-  }
-
   try {
-    await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    const base = creerBaseAirtable();
+    const auth = await authentifierCoach(req, res, base);
+    if (!auth) return;
 
+    // emailCoach1 et emailCoach2 éventuellement envoyés par l'app sont ignorés.
     const {
       nomBoxeur, prenomBoxeur,
       nomAdversaire, prenomAdversaire,
-      affichageCombat, dateSouhaitee,
+      dateSouhaitee,
       adresse, message,
-      emailCoach1, emailCoach2,
       clubBoxeur, clubAdversaire,
       categorieDemandeur, categorieAdversaire,
       typeCombat,
-      boxeurId, adversaireId,
-    } = req.body;
+      boxeurId: boxeurIdRecu, adversaireId: adversaireIdRecu,
+    } = req.body || {};
+
+    // Demandeur = e-mail du jeton
+    const emailCoach1 = auth.email;
+    const emailFormule = echapperFormule(auth.email);
+
+    // Comparaison de noms insensible à la casse et à l'ordre des mots : les
+    // versions de l'app antérieures au 14/11/2026 n'envoient ni boxeurId ni
+    // adversaireId, et découpent « Prénom Nom » au premier espace (un prénom
+    // composé se retrouve donc à cheval sur prénom et nom).
+    const normaliserNom = (str) => String(str || "").toLowerCase().trim().split(/\s+/).filter(Boolean).sort().join(" ");
+
+    // ── 1. Mon boxeur : par son ID s'il est fourni, sinon par son nom parmi
+    //       les boxeurs liés au coach connecté (lien Boxeurs.Coach).
+    let idsMesBoxeurs;
+    if (estIdAirtable(boxeurIdRecu)) {
+      let monBoxeur;
+      try {
+        monBoxeur = await base("Boxeurs").find(boxeurIdRecu);
+      } catch (findError) {
+        if (findError.statusCode === 404) return res.status(404).json({ error: "Boxeur introuvable" });
+        throw findError;
+      }
+      const coachsDuBoxeur = Array.isArray((monBoxeur.fields || {})["Coach"]) ? monBoxeur.fields["Coach"] : [];
+      if (!coachsDuBoxeur.includes(auth.coach.id)) {
+        return res.status(403).json({ error: "Ce boxeur n'appartient pas à ce coach" });
+      }
+      idsMesBoxeurs = [boxeurIdRecu];
+    } else {
+      const nomRecherche = normaliserNom(`${prenomBoxeur || ""} ${nomBoxeur || ""}`);
+      if (!nomRecherche) return res.status(400).json({ error: "Boxeur manquant" });
+      // Préfiltre par e-mail (ARRAYJOIN d'un lien renvoie les e-mails des coachs),
+      // puis contrôle exact sur l'ID de la fiche Coach.
+      const boxeursDuCoach = await base("Boxeurs").select({
+        filterByFormula: `FIND("${emailFormule}", LOWER(ARRAYJOIN({Coach})))`,
+        fields: ["Coach", "Prénom", "Nom du boxeur"],
+      }).all();
+      idsMesBoxeurs = boxeursDuCoach
+        .filter((r) => ((r.fields || {})["Coach"] || []).includes(auth.coach.id))
+        .filter((r) => normaliserNom(`${r.fields["Prénom"] || ""} ${r.fields["Nom du boxeur"] || ""}`) === nomRecherche)
+        .map((r) => r.id);
+      if (idsMesBoxeurs.length === 0) {
+        return res.status(404).json({ error: "Aucun de vos boxeurs ne porte ce nom" });
+      }
+    }
+
+    // ── 2. Adversaire et e-mail du coach adverse : retrouvés dans Matchs
+    //       possibles, avec la même règle que getMatchsPossibles (mon e-mail et
+    //       mon boxeur d'un côté, l'adversaire de l'autre). L'adversaire est
+    //       identifié par son ID s'il est fourni, sinon par son nom. Le filtre
+    //       Airtable ne fait que réduire la liste ; le contrôle exact est ici.
+    const adversaireParId = estIdAirtable(adversaireIdRecu);
+    const nomAdversaireRecherche = normaliserNom(`${prenomAdversaire || ""} ${nomAdversaire || ""}`);
+    if (!adversaireParId && !nomAdversaireRecherche) return res.status(400).json({ error: "Adversaire manquant" });
+
+    const candidats = await base("Matchs possibles").select({
+      filterByFormula: `OR(FIND("${emailFormule}", LOWER(ARRAYJOIN({Email coach 1}))), FIND("${emailFormule}", LOWER(ARRAYJOIN({Email coach 2}))))`,
+      fields: ["Email coach 1", "Email coach 2", "Boxeur 1", "Boxeur 2", "Nom et prénom boxeur 1", "Nom et prénom boxeur 2 "],
+    }).all();
+
+    // Combinaisons distinctes (mon boxeur, adversaire, coach adverse) trouvées
+    const correspondances = new Map();
+    for (const record of candidats) {
+      const f = record.fields || {};
+      const cotes = [
+        { email: emailDeChamp(f["Email coach 1"]), ids: f["Boxeur 1"] || [], autreEmail: emailDeChamp(f["Email coach 2"]), autreIds: f["Boxeur 2"] || [], autreNom: f["Nom et prénom boxeur 2 "] },
+        { email: emailDeChamp(f["Email coach 2"]), ids: f["Boxeur 2"] || [], autreEmail: emailDeChamp(f["Email coach 1"]), autreIds: f["Boxeur 1"] || [], autreNom: f["Nom et prénom boxeur 1"] },
+      ];
+      for (const c of cotes) {
+        if (c.email !== auth.email) continue;
+        const monId = idsMesBoxeurs.find((id) => c.ids.includes(id));
+        const idAdverse = c.autreIds[0] || null;
+        if (!monId || !idAdverse || !c.autreEmail) continue;
+        const adversaireOk = adversaireParId
+          ? idAdverse === adversaireIdRecu
+          : normaliserNom(c.autreNom) === nomAdversaireRecherche;
+        if (adversaireOk) correspondances.set(`${monId}|${idAdverse}|${c.autreEmail}`, { monId, idAdverse, emailAdverse: c.autreEmail });
+      }
+    }
+
+    if (correspondances.size === 0) {
+      return res.status(403).json({ error: "Ce combat ne fait pas partie de vos matchs possibles" });
+    }
+    if (correspondances.size > 1) {
+      // Homonymes (deux de mes boxeurs, ou deux adversaires, de même nom) :
+      // on ne choisit pas au hasard à qui rattacher le combat.
+      logger.error(`❌ addDemandeMatch: ${correspondances.size} combats possibles pour ces noms (${auth.email})`, {
+        event: "DEMANDE_MATCH_AMBIGUE", email: auth.email, correspondances: [...correspondances.keys()],
+      });
+      return res.status(409).json({
+        error: "Plusieurs boxeurs portent ce nom. Mettez l'application à jour pour envoyer cette demande.",
+        code: "BOXEUR_AMBIGU",
+      });
+    }
+    const { monId: boxeurId, idAdverse: adversaireId, emailAdverse: emailCoach2 } = [...correspondances.values()][0];
 
     const apiKey = process.env.AIRTABLE_SECRET_KEY;
     const baseId = process.env.AIRTABLE_BASE_ID_SECURE;
-
-    console.log("DEBUG: typeCombat reçu =", JSON.stringify(typeCombat));
-    console.log("DEBUG: dateSouhaitee reçue =", dateSouhaitee);
 
     const fields = {
       "Nom de mon boxeur": nomBoxeur || "",
@@ -1018,16 +1204,12 @@ exports.addDemandeMatch = onRequest({
       fields["Date souhaitée"] = dateSouhaitee;
     }
 
-    if (emailCoach2) fields["Email coach 2"] = emailCoach2;
+    fields["Email coach 2"] = emailCoach2;
 
     // Liens vers les fiches Boxeurs des deux combattants : c'est par eux que
-    // getBoxeurs rattache chaque combat de Résultats au bon boxeur. On ne les
-    // envoie que s'ils ont la forme d'un ID Airtable (sinon la création échouerait).
-    const estIdAirtable = (id) => typeof id === "string" && /^rec[A-Za-z0-9]{14}$/.test(id);
-    if (estIdAirtable(boxeurId)) fields["Mon boxeur"] = [boxeurId];
-    if (estIdAirtable(adversaireId)) fields["Boxeur adversaire"] = [adversaireId];
-
-    console.log('📤 Fields envoyés à Airtable:', JSON.stringify(fields));
+    // getBoxeurs rattache chaque combat de Résultats au bon boxeur.
+    fields["Mon boxeur"] = [boxeurId];
+    fields["Boxeur adversaire"] = [adversaireId];
 
     const response = await axios.post(
       `https://api.airtable.com/v0/${baseId}/Demandedematch`,
@@ -1035,16 +1217,14 @@ exports.addDemandeMatch = onRequest({
       { headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }, timeout: 10000 }
     );
 
-      // 🔔 Notification push au coach adverse
-  if (emailCoach2) {
+    // 🔔 Notification push au coach adverse
     const token = await getCoachPushTokenByEmail(emailCoach2);
-     await sendPushNotification(
-       token,
-       '🥊 Nouvelle demande de combat',
-       `${prenomBoxeur} ${nomBoxeur} vs ${prenomAdversaire} ${nomAdversaire}`,
-       { type: 'demande_recue', demandeId: response.data.id }
-     );
-   }
+    await sendPushNotification(
+      token,
+      '🥊 Nouvelle demande de combat',
+      `${prenomBoxeur} ${nomBoxeur} vs ${prenomAdversaire} ${nomAdversaire}`,
+      { type: 'demande_recue', demandeId: response.data.id }
+    );
 
     return res.status(200).json({ success: true, id: response.data.id });
 
@@ -1141,19 +1321,29 @@ exports.updateDemandeMatch = onRequest({
     return res.status(204).send("");
   }
 
-  const authorizationHeader = req.headers.authorization;
-  if (!authorizationHeader || !authorizationHeader.startsWith("Bearer ")) {
-    return res.status(401).json({ error: "Non autorisé" });
-  }
-
   try {
-    await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    const base = creerBaseAirtable();
+    const auth = await authentifierCoach(req, res, base);
+    if (!auth) return;
 
-    const { demandeId, statut, commentaireRefus } = req.body;
+    const { demandeId, statut, commentaireRefus } = req.body || {};
 
-    if (!demandeId) return res.status(400).json({ error: "demandeId manquant" });
+    if (!estIdAirtable(demandeId)) return res.status(400).json({ error: "demandeId manquant ou invalide" });
     if (!statut || !["Accepté", "Refusé"].includes(statut)) {
       return res.status(400).json({ error: "statut invalide (Accepté ou Refusé attendu)" });
+    }
+
+    // Seul le coach destinataire (Email coach 2) peut accepter ou refuser.
+    let demande;
+    try {
+      demande = await base("Demandedematch").find(demandeId);
+    } catch (findError) {
+      if (findError.statusCode === 404) return res.status(404).json({ error: "Demande introuvable" });
+      throw findError;
+    }
+    const fDemande = demande.fields || {};
+    if (emailDeChamp(fDemande["Email coach 2"]) !== auth.email) {
+      return res.status(403).json({ error: "Seul le coach destinataire peut répondre à cette demande" });
     }
 
     const apiKey = process.env.AIRTABLE_SECRET_KEY;
@@ -1175,13 +1365,9 @@ exports.updateDemandeMatch = onRequest({
       { headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }, timeout: 10000 }
     );
 
-       // 🔔 Notification push au coach demandeur
+       // 🔔 Notification push au coach demandeur (fiche déjà lue ci-dessus)
    try {
-     const recordResponse = await axios.get(
-       `https://api.airtable.com/v0/${baseId}/Demandedematch/${demandeId}`,
-       { headers: { Authorization: `Bearer ${apiKey}` }, timeout: 10000 }
-     );
-     const f = recordResponse.data.fields || {};
+     const f = fDemande;
      const emailCoach1 = f["Email Coach 1"] || "";
      const nomBoxeur = `${f["Prénom de mon boxeur"] || ""} ${f["Nom de mon boxeur"] || ""}`.trim();
      const nomAdversaire = `${f["Prénom du boxeur adversaire"] || ""} ${f["Nom du boxeur adversaire"] || ""}`.trim();
@@ -1451,18 +1637,39 @@ exports.submitResultatCombat = onRequest({
     return res.status(204).send("");
   }
 
-  const authorizationHeader = req.headers.authorization;
-  if (!authorizationHeader || !authorizationHeader.startsWith("Bearer ")) {
-    return res.status(401).json({ error: "Non autorisé" });
-  }
-
   try {
-    await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    const base = creerBaseAirtable();
+    const auth = await authentifierCoach(req, res, base);
+    if (!auth) return;
 
-    const { resultatId, role, scoreBoxeur, round, typeVictoire, commentaire, gagnant } = req.body;
+    const { resultatId, scoreBoxeur, round, typeVictoire, commentaire, gagnant } = req.body || {};
 
-    if (!resultatId) return res.status(400).json({ error: "resultatId manquant" });
-    if (!role || !["A", "B"].includes(role)) return res.status(400).json({ error: "role invalide" });
+    if (!estIdAirtable(resultatId)) return res.status(400).json({ error: "resultatId manquant ou invalide" });
+
+    // Le côté A ou B est déduit de la fiche Résultats, pas du `role` envoyé par l'app.
+    let resultat;
+    try {
+      resultat = await base("Résultats").find(resultatId);
+    } catch (findError) {
+      if (findError.statusCode === 404) return res.status(404).json({ error: "Combat introuvable" });
+      throw findError;
+    }
+    const fResultat = resultat.fields || {};
+    const estCoachA = emailDeChamp(fResultat["Email coach A"]) === auth.email;
+    const estCoachB = emailDeChamp(fResultat["Email coach B"]) === auth.email;
+    let role;
+    if (estCoachA && estCoachB) {
+      // Combat entre deux boxeurs du même coach : les deux côtés lui appartiennent,
+      // le role envoyé par l'app ne sert qu'à choisir lequel il saisit.
+      role = ["A", "B"].includes(req.body.role) ? req.body.role : null;
+      if (!role) return res.status(400).json({ error: "role invalide" });
+    } else if (estCoachA) {
+      role = "A";
+    } else if (estCoachB) {
+      role = "B";
+    } else {
+      return res.status(403).json({ error: "Ce combat ne concerne pas ce coach" });
+    }
 
     // Issue déclarée par le coach, du point de vue de son propre boxeur
     const RESULTATS = { monBoxeur: "Victoire", adversaire: "Défaite", nul: "Nul" };
