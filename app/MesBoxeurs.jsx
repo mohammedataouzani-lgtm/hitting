@@ -49,12 +49,30 @@ const withTimeout = (promise, ms, label = "opération") =>
 
 const NIVEAUX = ["Débutant", "Espoir", "Elite"];
 const SEXES = ["Homme", "Femme"];
-const FIELD_LABELS = {
-  prenom: "Prénom",
-  nom: "Nom",
-  sexe: "Sexe",
-  niveau: "Niveau",
+// Les quatre champs du palmarès tiennent sur une seule ligne.
+const PALMARES_KEYS = ["victoires", "defaites", "nuls", "ko"];
+
+// Libellés des champs obligatoires, dans l'ordre du formulaire.
+// Seule liste utilisée par l'alerte et par le bandeau d'erreur.
+const REQUIRED_LABELS = {
+  prenom: "le prénom",
+  nom: "le nom",
+  dateNaissance: "la date de naissance",
+  sexe: "le sexe",
+  numeroLicence: "le numéro de licence",
+  photoLicence: "la photo de la licence",
+  niveau: "le niveau",
+  poids: "le poids",
+  palmares: "le palmarès (victoires, défaites, nuls, K.O)",
 };
+
+// Libellés des champs en erreur, dans l'ordre du formulaire.
+const champsManquants = (errors) =>
+  Object.keys(REQUIRED_LABELS)
+    .filter((k) =>
+      k === "palmares" ? PALMARES_KEYS.some((p) => errors[p]) : errors[k],
+    )
+    .map((k) => REQUIRED_LABELS[k]);
 
 function BoxerCard({ boxer, onEdit, onPress, onResume }) {
   const borderColor = boxer.sexe === "F" ? "#E91E63" : "#2196F3";
@@ -179,6 +197,8 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [dateObj, setDateObj] = useState(null);
+  // iOS : date affichée par la roulette, écrite dans le champ seulement sur « Valider ».
+  const [dateTemp, setDateTemp] = useState(new Date(2000, 0, 1));
 
   React.useEffect(() => {
     const showEvent =
@@ -232,10 +252,11 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
     setPoids(b.poids ? String(b.poids) : "");
     setCategoriePoids(b.categoriePoids || null);
     setNumeroLicence(b.numeroLicence ? String(b.numeroLicence) : "");
-    setVictoires(b.vic ? String(b.vic) : "");
-    setDefaites(b.def ? String(b.def) : "");
-    setNuls(b.nuls ? String(b.nuls) : "");
-    setKo(b.ko ? String(b.ko) : "");
+    // 0 revient sous la forme « 0 » : seule une valeur absente laisse le champ vide.
+    setVictoires(b.vic != null ? String(b.vic) : "");
+    setDefaites(b.def != null ? String(b.def) : "");
+    setNuls(b.nuls != null ? String(b.nuls) : "");
+    setKo(b.ko != null ? String(b.ko) : "");
     setPhotoBoxeur(b.photo ? { uri: b.photo, base64: null } : null);
     setPhotoLicence(b.photoLicence ? { uri: b.photoLicence, base64: null } : null);
     setErrors({});
@@ -290,6 +311,76 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
       },
       { text: "Annuler", style: "cancel" },
     ]);
+  };
+
+  const handlePickPhotoLicence = async () => {
+    const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!permission.granted) {
+      Alert.alert("Permission requise", "Autorisez l'accès à vos photos.");
+      return;
+    }
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ["images"],
+      allowsEditing: true,
+      quality: 0.7,
+      base64: true,
+    });
+    if (!result.canceled) {
+      setPhotoLicence(result.assets[0]);
+      setErrors((p) => ({ ...p, photoLicence: false }));
+    }
+  };
+
+  const handleTakePhotoLicence = async () => {
+    const permission = await ImagePicker.requestCameraPermissionsAsync();
+    if (!permission.granted) {
+      Alert.alert(
+        "Permission requise",
+        "Autorisez l'accès à l'appareil photo.",
+      );
+      return;
+    }
+    const result = await ImagePicker.launchCameraAsync({
+      allowsEditing: true,
+      quality: 0.7,
+      base64: true,
+    });
+    if (!result.canceled) {
+      setPhotoLicence(result.assets[0]);
+      setErrors((p) => ({ ...p, photoLicence: false }));
+    }
+  };
+
+  const handleChangePhotoLicence = () => {
+    Alert.alert("Photo de la licence", "Sélectionnez une option :", [
+      { text: "Prendre une photo 📷", onPress: handleTakePhotoLicence },
+      {
+        text: "Choisir depuis la bibliothèque 🖼️",
+        onPress: handlePickPhotoLicence,
+      },
+      { text: "Annuler", style: "cancel" },
+    ]);
+  };
+
+  const formaterDate = (d) => {
+    const jj = String(d.getDate()).padStart(2, "0");
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    return `${jj}/${mm}/${d.getFullYear()}`;
+  };
+
+  const ouvrirDatePicker = () => {
+    if (Platform.OS === "ios") {
+      Keyboard.dismiss();
+      setDateTemp(dateObj || new Date(2000, 0, 1));
+    }
+    setShowDatePicker(true);
+  };
+
+  const validerDateIos = () => {
+    setDateObj(dateTemp);
+    setDateNaissance(formaterDate(dateTemp));
+    setErrors((p) => ({ ...p, dateNaissance: false }));
+    setShowDatePicker(false);
   };
 
   React.useEffect(() => {
@@ -350,32 +441,25 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
     const e = {};
     if (!nom.trim()) e.nom = true;
     if (!prenom.trim()) e.prenom = true;
+    if (!dateNaissance) e.dateNaissance = true;
     if (!sexe) e.sexe = true;
     if (!niveau) e.niveau = true;
     if (!numeroLicence.trim()) e.numeroLicence = true;
-    if (!photoBoxeur) e.photoBoxeur = true;
     if (!photoLicence) e.photoLicence = true;
+    // 0 est une valeur valide : seul un champ vide bloque l'envoi.
+    if (!poids.trim()) e.poids = true;
+    if (!victoires.trim()) e.victoires = true;
+    if (!defaites.trim()) e.defaites = true;
+    if (!nuls.trim()) e.nuls = true;
+    if (!ko.trim()) e.ko = true;
     return e;
-  };
-
-  // Libellés affichés dans l'alerte, dans l'ordre du formulaire.
-  const REQUIRED_LABELS = {
-    photoBoxeur: "la photo du boxeur",
-    prenom: "le prénom",
-    nom: "le nom",
-    sexe: "le sexe",
-    numeroLicence: "le numéro de licence",
-    photoLicence: "la photo de la licence",
-    niveau: "le niveau",
   };
 
   const handleSubmit = async () => {
     const e = validate();
     if (Object.keys(e).length > 0) {
       setErrors(e);
-      const missing = Object.keys(REQUIRED_LABELS)
-        .filter((k) => e[k])
-        .map((k) => `• ${REQUIRED_LABELS[k]}`);
+      const missing = champsManquants(e).map((l) => `• ${l}`);
       Alert.alert(
         "Champs obligatoires manquants",
         `Merci de compléter :\n${missing.join("\n")}`,
@@ -585,13 +669,7 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
                     style={s.boxeurPhoto}
                   />
                 ) : (
-                  <View
-                    style={[
-                      s.boxeurPhoto,
-                      s.boxeurPhotoEmpty,
-                      errors.photoBoxeur && s.boxeurPhotoError,
-                    ]}
-                  />
+                  <View style={[s.boxeurPhoto, s.boxeurPhotoEmpty]} />
                 )}
                 <TouchableOpacity
                   activeOpacity={0.8}
@@ -601,7 +679,7 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
                   <Text style={s.avatarEditIcon}>✏️</Text>
                 </TouchableOpacity>
               </View>
-              <Text style={s.boxeurPhotoLabel}>Photo *</Text>
+              <Text style={s.boxeurPhotoLabel}>Photo</Text>
             </View>
 
             <Text style={s.sectionLabel}>IDENTITÉ</Text>
@@ -635,11 +713,11 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
               </View>
             </View>
 
-            <Text style={s.fieldLabel}>Date de naissance</Text>
-            <Pressable onPress={() => setShowDatePicker(true)}>
+            <Text style={s.fieldLabel}>Date de naissance *</Text>
+            <Pressable onPress={ouvrirDatePicker}>
               <View pointerEvents="none">
                 <TextInput
-                  style={[s.input, { marginBottom: 16 }]}
+                  style={[s.input, { marginBottom: 16 }, errors.dateNaissance && s.inputError]}
                   placeholder="jj/mm/aaaa"
                   placeholderTextColor="#C0C0C0"
                   value={dateNaissance}
@@ -648,7 +726,7 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
               </View>
             </Pressable>
 
-     {showDatePicker && (
+     {Platform.OS === "android" && showDatePicker && (
   <>
     <View style={s.datePickerHeader}>
       <TouchableOpacity onPress={() => setShowDatePicker(false)}>
@@ -672,6 +750,7 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
           const mm = String(selectedDate.getMonth() + 1).padStart(2, '0');
           const aaaa = selectedDate.getFullYear();
           setDateNaissance(`${jj}/${mm}/${aaaa}`);
+          setErrors((p) => ({ ...p, dateNaissance: false }));
         }
       }}
     />
@@ -722,27 +801,7 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
                 { height: 80, justifyContent: "center", alignItems: "center" },
                 errors.photoLicence && s.inputError,
               ]}
-              onPress={async () => {
-                const permission =
-                  await ImagePicker.requestMediaLibraryPermissionsAsync();
-                if (!permission.granted) {
-                  Alert.alert(
-                    "Permission requise",
-                    "Autorisez l'accès à vos photos.",
-                  );
-                  return;
-                }
-                const result = await ImagePicker.launchImageLibraryAsync({
-                  mediaTypes: ["images"],
-                  allowsEditing: true,
-                  quality: 0.7,
-                  base64: true,
-                });
-                if (!result.canceled) {
-                  setPhotoLicence(result.assets[0]);
-                  setErrors((p) => ({ ...p, photoLicence: false }));
-                }
-              }}
+              onPress={handleChangePhotoLicence}
             >
               {photoLicence ? (
                 <Image
@@ -751,7 +810,7 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
                 />
               ) : (
                 <Text style={{ color: "#C0C0C0", fontSize: 15 }}>
-                  📷 Importer la photo de licence
+                  📷 Ajouter la photo de licence
                 </Text>
               )}
             </TouchableOpacity>
@@ -782,13 +841,13 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
               ))}
             </View>
 
-            <Text style={s.fieldLabel}>Poids (kg)</Text>
+            <Text style={s.fieldLabel}>Poids (kg) *</Text>
             <TextInput
-              style={[s.input, { marginBottom: 16 }]}
+              style={[s.input, { marginBottom: 16 }, errors.poids && s.inputError]}
               placeholder="ex : 75"
               placeholderTextColor="#C0C0C0"
               value={poids}
-              onChangeText={setPoids}
+              onChangeText={(v) => { setPoids(v); setErrors((p) => ({ ...p, poids: false })); }}
               keyboardType="numeric"
                ref={poidsRef}
  returnKeyType="done"
@@ -798,52 +857,55 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
             <Text style={{ fontSize: 12, color: '#888', lineHeight: 17, marginBottom: 12 }}>
               Combats non enregistrés dans Hitting, y compris ceux d’avant votre arrivée. Les combats saisis dans l’application s’y ajoutent automatiquement dans les statistiques.
             </Text>
+            <Text style={{ fontSize: 12, color: '#888', lineHeight: 17, marginBottom: 12 }}>
+              Mettez 0 si le boxeur n'a jamais combattu.
+            </Text>
             <View style={s.row}>
               <View style={{ flex: 1 }}>
-                <Text style={s.fieldLabel}>Victoires</Text>
+                <Text style={s.fieldLabel}>Victoires *</Text>
                 <TextInput
-                  style={s.input}
+                  style={[s.input, errors.victoires && s.inputError]}
                   placeholder="0"
                   placeholderTextColor="#C0C0C0"
                   value={victoires}
-                  onChangeText={setVictoires}
+                  onChangeText={(v) => { setVictoires(v); setErrors((p) => ({ ...p, victoires: false })); }}
                   keyboardType="numeric"
                 />
               </View>
               <View style={{ width: 12 }} />
               <View style={{ flex: 1 }}>
-                <Text style={s.fieldLabel}>Défaites</Text>
+                <Text style={s.fieldLabel}>Défaites *</Text>
                 <TextInput
-                  style={s.input}
+                  style={[s.input, errors.defaites && s.inputError]}
                   placeholder="0"
                   placeholderTextColor="#C0C0C0"
                   value={defaites}
-                  onChangeText={setDefaites}
+                  onChangeText={(v) => { setDefaites(v); setErrors((p) => ({ ...p, defaites: false })); }}
                   keyboardType="numeric"
                 />
               </View>
             </View>
             <View style={s.row}>
               <View style={{ flex: 1 }}>
-                <Text style={s.fieldLabel}>Nuls</Text>
+                <Text style={s.fieldLabel}>Nuls *</Text>
                 <TextInput
-                  style={s.input}
+                  style={[s.input, errors.nuls && s.inputError]}
                   placeholder="0"
                   placeholderTextColor="#C0C0C0"
                   value={nuls}
-                  onChangeText={setNuls}
+                  onChangeText={(v) => { setNuls(v); setErrors((p) => ({ ...p, nuls: false })); }}
                   keyboardType="numeric"
                 />
               </View>
               <View style={{ width: 12 }} />
               <View style={{ flex: 1 }}>
-                <Text style={s.fieldLabel}>K.O</Text>
+                <Text style={s.fieldLabel}>K.O *</Text>
                 <TextInput
-                  style={s.input}
+                  style={[s.input, errors.ko && s.inputError]}
                   placeholder="0"
                   placeholderTextColor="#C0C0C0"
                   value={ko}
-                  onChangeText={setKo}
+                  onChangeText={(v) => { setKo(v); setErrors((p) => ({ ...p, ko: false })); }}
                   keyboardType="numeric"
                 />
               </View>
@@ -853,10 +915,7 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
   <View style={s.errorBanner}>
     <Text style={s.errorBannerTxt}>
       ⚠️ Merci de renseigner :{" "}
-      {Object.keys(errors)
-        .filter((k) => errors[k])
-        .map((k) => FIELD_LABELS[k])
-        .join(", ")}
+      {champsManquants(errors).join(", ")}
     </Text>
   </View>
 )}
@@ -894,6 +953,36 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
           </ScrollView>
         </KeyboardAvoidingView>
       </Animated.View>
+
+      {/* iOS : panneau de date en bas de l'écran, par-dessus le formulaire.
+          Placé en absolu dans ce Modal plutôt que dans un second Modal,
+          qui s'affiche mal par-dessus un Modal sur iOS. */}
+      {Platform.OS === "ios" && showDatePicker && (
+        <View style={StyleSheet.absoluteFill}>
+          <Pressable style={s.backdrop} onPress={() => setShowDatePicker(false)} />
+          <View style={s.datePanel}>
+            <View style={s.datePanelHeader}>
+              <TouchableOpacity onPress={() => setShowDatePicker(false)}>
+                <Text style={s.datePanelAnnulerTxt}>Annuler</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={validerDateIos}>
+                <Text style={s.datePanelValiderTxt}>Valider</Text>
+              </TouchableOpacity>
+            </View>
+            <DateTimePicker
+              value={dateTemp}
+              mode="date"
+              display="spinner"
+              themeVariant="light"
+              locale="fr-FR"
+              maximumDate={new Date()}
+              onChange={(event, selectedDate) => {
+                if (selectedDate) setDateTemp(selectedDate);
+              }}
+            />
+          </View>
+        </View>
+      )}
     </Modal>
   );
 }
@@ -1513,6 +1602,27 @@ const s = StyleSheet.create({
     marginBottom: 16,
   },
   inputError: { borderColor: "#EF5350", backgroundColor: "#FFF5F5" },
+  datePanel: {
+    position: "absolute",
+    bottom: 0,
+    left: 0,
+    right: 0,
+    backgroundColor: "#fff",
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    paddingBottom: 34,
+  },
+  datePanelHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingHorizontal: 20,
+    paddingVertical: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: "#F0F0F0",
+  },
+  datePanelAnnulerTxt: { fontSize: 16, color: "#888" },
+  datePanelValiderTxt: { fontSize: 16, fontWeight: "700", color: "#E53935" },
   dateRow: {
     flexDirection: "row",
     alignItems: "center",
