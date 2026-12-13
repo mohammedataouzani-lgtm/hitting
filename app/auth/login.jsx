@@ -22,10 +22,6 @@ import {
   doc,
   getDoc,
   getFirestore,
-  collection,
-  query,
-  where,
-  getDocs,
 } from "firebase/firestore";
 import { getAuth, sendPasswordResetEmail } from "firebase/auth";
 
@@ -133,16 +129,22 @@ export default function LoginScreen({ navigation }) {
     if (!searchPrenom.trim() || !searchTel.trim()) { Alert.alert("Erreur", "Veuillez remplir tous les champs."); return; }
     setSearchLoading(true);
     try {
-      const db = getFirestore();
-      const q = query(collection(db, "coaches"), where("firstName", "==", searchPrenom.trim()), where("telephone", "==", searchTel.trim()));
-      const snapshot = await getDocs(q);
-      if (snapshot.empty) {
+      // Recherche côté serveur : les règles Firestore interdisent de lire le
+      // document d'un autre coach, et le serveur ne renvoie que l'e-mail masqué.
+      const response = await fetch(
+        "https://europe-west9-hitting-23de9.cloudfunctions.net/retrouverEmailOublie",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prenom: searchPrenom.trim(), telephone: searchTel.trim() }),
+        },
+      );
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.error || `HTTP ${response.status}`);
+      if (!data.trouve) {
         Alert.alert("Introuvable", "Aucun compte trouvé avec ces informations.");
       } else {
-        const coach = snapshot.docs[0].data();
-        const foundEmail = coach.email || "";
-        const maskedEmail = maskEmail(foundEmail);
-        Alert.alert("Compte trouvé", `Votre identifiant est : ${maskedEmail}\n\nConnectez-vous avec cet email.`,
+        Alert.alert("Compte trouvé", `Votre identifiant est : ${data.emailMasque}\n\nConnectez-vous avec cet email.`,
           [{ text: "OK", onPress: () => { setShowForgotEmail(false); setSearchPrenom(""); setSearchTel(""); } }]);
       }
     } catch (error) {
@@ -150,12 +152,6 @@ export default function LoginScreen({ navigation }) {
     } finally {
       setSearchLoading(false);
     }
-  };
-
-  const maskEmail = (email) => {
-    if (!email || !email.includes("@")) return email;
-    const [local, domain] = email.split("@");
-    return `${local.slice(0, 3)}${"*".repeat(Math.max(local.length - 3, 2))}@${domain}`;
   };
 
   const handleScroll = (event) => {
