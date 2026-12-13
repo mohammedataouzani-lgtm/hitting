@@ -1080,6 +1080,109 @@ const combats = demandesAccepteesRecords.map(record => {
   }
 });
 
+// ===== CLOUD FUNCTION v2: getEvenementsPublics =====
+// Publique, sans authentification : alimente la section événements du site vitrine.
+// Ne renvoie que des champs publiables, lus par ID de champ : le champ Contact
+// (téléphone du club, fldDlgoo2vzkv0HBP) n'est jamais demandé à Airtable.
+const EVT_PUBLICS = {
+  table: "tblt1IrGv4vBYYBcu",
+  nom: "fldZxR62xICqYPWAb",
+  date: "fldjGR9qUNZV8WABI",
+  adresse: "fldcqNnXd4E1UVWm2",
+  club: "fldw3rvnGMCGlMHmt",   // lookup : tableau de noms
+  prix: "fldGAGdJ9N8hz5Cyo",
+  affiche: "fldVpAel9dMF8jKqa", // pièces jointes
+};
+const EVT_PUBLICS_ORIGINES = ["https://hitting.fr", "https://www.hitting.fr"];
+const EVT_PUBLICS_TTL_MS = 5 * 60 * 1000;
+// Cache par instance : chaque instance Cloud Run garde le sien.
+let evtPublicsCache = { data: null, expireA: 0 };
+let evtPublicsEnCours = null; // évite plusieurs appels Airtable simultanés
+
+// Décalage (ms) entre l'heure de Paris et UTC à l'instant donné (+1 h l'hiver, +2 h l'été).
+function decalageParisMs(instant) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone: "Europe/Paris", hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }).formatToParts(instant).map((x) => [x.type, x.value]));
+  const commeUtc = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second);
+  return commeUtc - Math.floor(instant.getTime() / 1000) * 1000;
+}
+
+// Minuit (heure de Paris) du jour courant à Paris, en Date UTC.
+// Les changements d'heure ont lieu entre 2 h et 3 h : le décalage à minuit est fiable.
+function debutJourneeParis(maintenant = new Date()) {
+  const [a, m, j] = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Paris" })
+    .format(maintenant).split("-").map(Number);
+  const minuitUtc = Date.UTC(a, m - 1, j);
+  return new Date(minuitUtc - decalageParisMs(new Date(minuitUtc)));
+}
+
+async function chargerEvenementsPublics() {
+  const debutJournee = debutJourneeParis().toISOString();
+  const records = await creerBaseAirtable()(EVT_PUBLICS.table).select({
+    returnFieldsByFieldId: true,
+    fields: [EVT_PUBLICS.nom, EVT_PUBLICS.date, EVT_PUBLICS.adresse, EVT_PUBLICS.club, EVT_PUBLICS.prix, EVT_PUBLICS.affiche],
+    // Statuts publiés : « A venir » et « En cours ». « Términé » et « Annulé » sont exclus,
+    // de même que tout statut ajouté plus tard (liste blanche).
+    // Date : depuis minuit (Paris) du jour courant, pour qu'un gala du soir reste
+    // visible toute la journée et disparaisse le lendemain. Sans date : exclu.
+    filterByFormula: `AND(OR({Statut} = "A venir", {Statut} = "En cours"), {Date et heure}, NOT(IS_BEFORE({Date et heure}, DATETIME_PARSE("${debutJournee}"))))`,
+    sort: [{ field: EVT_PUBLICS.date, direction: "asc" }],
+    maxRecords: 10,
+  }).all();
+
+  return records.map((record) => {
+    const f = record.fields || {};
+    const club = f[EVT_PUBLICS.club];
+    const affiche = Array.isArray(f[EVT_PUBLICS.affiche]) ? f[EVT_PUBLICS.affiche][0] : null;
+    return {
+      id: record.id,
+      nom: f[EVT_PUBLICS.nom] || "",
+      date: f[EVT_PUBLICS.date] || null, // ISO 8601 UTC
+      adresse: f[EVT_PUBLICS.adresse] || "",
+      club: (Array.isArray(club) ? club[0] : club) || "",
+      prix: typeof f[EVT_PUBLICS.prix] === "number" ? f[EVT_PUBLICS.prix] : null, // en euros
+      affiche: affiche ? affiche.url : null,
+    };
+  });
+}
+
+exports.getEvenementsPublics = onRequest({
+  region: "europe-west9",
+  secrets: ["AIRTABLE_SECRET_KEY", "AIRTABLE_BASE_ID_SECURE"]
+}, async (req, res) => {
+  const origine = req.headers.origin;
+  if (EVT_PUBLICS_ORIGINES.includes(origine)) res.set("Access-Control-Allow-Origin", origine);
+  res.set("Vary", "Origin");
+  res.set("Access-Control-Allow-Methods", "GET, OPTIONS");
+  res.set("Access-Control-Allow-Headers", "Content-Type");
+  if (req.method === "OPTIONS") return res.status(204).send("");
+  if (req.method !== "GET") return res.status(405).json({ error: "Méthode non autorisée" });
+
+  try {
+    if (!evtPublicsCache.data || Date.now() >= evtPublicsCache.expireA) {
+      if (!evtPublicsEnCours) {
+        evtPublicsEnCours = chargerEvenementsPublics()
+          .then((data) => { evtPublicsCache = { data, expireA: Date.now() + EVT_PUBLICS_TTL_MS }; })
+          .finally(() => { evtPublicsEnCours = null; });
+      }
+      await evtPublicsEnCours;
+    }
+    res.set("Cache-Control", "public, max-age=300, s-maxage=300");
+    return res.status(200).json({ evenements: evtPublicsCache.data });
+  } catch (error) {
+    console.error("❌ Erreur getEvenementsPublics :", error.response ? JSON.stringify(error.response.data) : error.message);
+    // Airtable indisponible : on sert la dernière liste connue plutôt qu'une erreur
+    if (evtPublicsCache.data) {
+      res.set("Cache-Control", "public, max-age=60");
+      return res.status(200).json({ evenements: evtPublicsCache.data });
+    }
+    res.set("Cache-Control", "no-store");
+    return res.status(500).json({ error: "Erreur lors de la récupération des événements" });
+  }
+});
+
 exports.getMatchsPossibles = onRequest({
   region: "europe-west9",
   secrets: ["AIRTABLE_SECRET_KEY", "AIRTABLE_BASE_ID_SECURE"]
