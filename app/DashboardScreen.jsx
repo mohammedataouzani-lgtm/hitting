@@ -12,7 +12,6 @@ import {
   PanResponder,
   Modal,
   TouchableWithoutFeedback,
-  ActivityIndicator,
   FlatList,
   Image,
 } from 'react-native';
@@ -24,6 +23,7 @@ import { getAuth } from 'firebase/auth';
 import { doc, getDoc, getFirestore } from 'firebase/firestore';
 import { useNotifications } from '../NotificationContext';
 import { TAB_BAR_HEIGHT } from './components/BottomTabBar';
+import LogoChargement from './components/LogoChargement';
 
 const { width, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const BOTTOM_SHEET_MAX_HEIGHT = SCREEN_HEIGHT * 0.85;
@@ -565,8 +565,7 @@ export default function DashboardScreen({ navigation }) {
   if (loading) {
     return (
       <View style={styles.containerCenter}>
-        <ActivityIndicator size="large" color="#2B5BB8" />
-        <Text style={styles.loadingText}>Préparation du ring...</Text>
+        <LogoChargement texte="Chargement du ring" />
       </View>
     );
   }
@@ -856,7 +855,6 @@ export default function DashboardScreen({ navigation }) {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#fff' },
   containerCenter: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#fff' },
-  loadingText: { marginTop: 10, color: '#666', fontWeight: '500' },
   header: { paddingTop: Platform.OS === 'ios' ? 56 : (StatusBar.currentHeight ?? 24) + 16, paddingHorizontal: 20, paddingBottom: 26 },
   greet: { fontSize: 32, fontWeight: '800', color: '#fff', letterSpacing: -0.5, marginBottom: 3 },
   clubName: { fontSize: 14, color: 'rgba(255,255,255,0.85)', marginBottom: 20 },
