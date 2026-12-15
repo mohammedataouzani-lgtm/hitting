@@ -11,6 +11,16 @@ import { getAuth } from 'firebase/auth';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import * as ImagePicker from 'expo-image-picker';
 
+// Même limite et même message que le serveur (functions/imagesRecues.js)
+const TAILLE_MAX_AFFICHE = 8 * 1024 * 1024;
+const MESSAGE_AFFICHE_TROP_LOURDE = "Cette image est trop lourde (8 Mo au maximum). Choisissez une autre image.";
+
+// Taille décodée d'un base64, sans le décoder (3 octets pour 4 caractères)
+function tailleDecodee(base64) {
+  const brut = String(base64).replace(/\s+/g, '');
+  return Math.floor((brut.length * 3) / 4) - (brut.endsWith('==') ? 2 : brut.endsWith('=') ? 1 : 0);
+}
+
 const { width, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const BOTTOM_SHEET_MAX_HEIGHT = SCREEN_HEIGHT * 0.70;
 const SAFE_AREA_TOP = Platform.OS === 'ios' ? 44 : (StatusBar.currentHeight ?? 24);
@@ -200,6 +210,10 @@ function AddEventSheet({ visible, onClose, onAdd }) {
 
   const handleSubmit = async () => {
     if (!titre || !salle) return Alert.alert("Erreur", "Remplissez au moins le Titre et le Lieu.");
+    // Affiche trop lourde : refusée tout de suite, sans envoi, formulaire gardé
+    if (affiche && tailleDecodee(affiche.base64) > TAILLE_MAX_AFFICHE) {
+      return Alert.alert("Affiche refusée", MESSAGE_AFFICHE_TROP_LOURDE);
+    }
     setLoading(true);
     try {
       const auth = getAuth();
@@ -227,6 +241,12 @@ function AddEventSheet({ visible, onClose, onAdd }) {
         }
         if (code === 'IMAGE_TROP_LOURDE' || code === 'IMAGE_FORMAT') {
           Alert.alert("Affiche refusée", corps.error || "Choisissez une autre image.");
+          return;
+        }
+        // Requête plus lourde que la limite de Cloud Functions (environ 10 Mo) :
+        // 413, ou une réponse qui n'est pas du JSON, avant même notre code
+        if (response.status === 413 || (corps === null && affiche)) {
+          Alert.alert("Affiche refusée", MESSAGE_AFFICHE_TROP_LOURDE);
           return;
         }
         throw new Error(`Erreur serveur ${response.status}`);
