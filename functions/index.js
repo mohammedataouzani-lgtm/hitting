@@ -372,6 +372,12 @@ async function authentifierCoach(req, res, base, { ficheObligatoire = true, emai
   }
 
   if (!coach && ficheObligatoire) {
+    // Compte connecté sans fiche Coach : inscription interrompue, à relancer.
+    // Nom de la fonction : FUNCTION_TARGET, posé par Cloud Functions sur
+    // chaque fonction déployée (une fonction par service en 2e génération).
+    logger.warn(`⚠️ Compte ${uidCourt(uid)}… sans fiche Coach`, {
+      event: "FICHE_COACH_ABSENTE", uid: uidCourt(uid), fonction: process.env.FUNCTION_TARGET || "inconnue",
+    });
     // Statut 403 inchangé (apps 1.0.5 / 1.0.6) ; le code permet à une version
     // future de renvoyer le coach vers la fin de son inscription.
     res.status(403).json({

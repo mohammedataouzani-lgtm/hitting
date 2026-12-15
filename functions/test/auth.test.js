@@ -616,6 +616,32 @@ async function test(name, f) {
       assert.ok(!calls.some((c) => c.op === "find" && c.table === "Coach"), `${fn} : find() sur la fiche morte`);
     }
   });
+  await test("FICHE_COACH_ABSENTE : avertissement avec uid tronqué et nom de la fonction, sans e-mail", async () => {
+    // En production, Cloud Functions pose FUNCTION_TARGET (nom de la fonction exportée)
+    const avant = process.env.FUNCTION_TARGET;
+    try {
+      for (const fn of ["getDashboardStats", "addBoxeurEnAttente"]) {
+        process.env.FUNCTION_TARGET = fn;
+        ficheAbsente(await call(fn, "tok-orphan", { nom: "X" }));
+        const avert = calls.filter((c) => c.op === "warn" && c.a[1] && c.a[1].event === "FICHE_COACH_ABSENTE");
+        assert.strictEqual(avert.length, 1, `${fn} : ${avert.length} avertissement(s)`);
+        assert.deepStrictEqual(avert[0].a[1], { event: "FICHE_COACH_ABSENTE", uid: "uidOrp", fonction: fn });
+        const texte = JSON.stringify(avert[0].a);
+        assert.ok(!texte.includes("@") && !texte.includes("uidOrphan"), texte);
+      }
+      delete process.env.FUNCTION_TARGET;
+      await call("getDashboardStats", "tok-orphan");
+      assert.strictEqual(averti("FICHE_COACH_ABSENTE").a[1].fonction, "inconnue");
+    } finally {
+      if (avant === undefined) delete process.env.FUNCTION_TARGET; else process.env.FUNCTION_TARGET = avant;
+    }
+  });
+  await test("FICHE_COACH_ABSENTE : pas d'avertissement quand la fiche est facultative (deleteCoachAccount) ou trouvée", async () => {
+    await call("deleteCoachAccount", "tok-orphan");
+    assert.ok(!averti("FICHE_COACH_ABSENTE"));
+    await call("addBoxeurEnAttente", "tok-alice", { nom: "X" });
+    assert.ok(!averti("FICHE_COACH_ABSENTE"));
+  });
   await test("deleteCoachAccount : airtableRecordId mort, fiche déjà supprimée → 200, compte Auth et coaches/ supprimés", async () => {
     airtable403SiAbsente = true;
     firestoreDocs["coaches/uidOrphan"] = { email: "orphan@club.fr", airtableRecordId: ID(777) };
