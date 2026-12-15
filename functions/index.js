@@ -10,6 +10,7 @@ const { logger } = require("firebase-functions");
 const admin = require("firebase-admin");
 const cacheFicheCoach = require("./cacheFicheCoach");
 const telephoneCoach = require("./telephoneCoach");
+const coachsDemandes = require("./coachsDemandes");
 const axios = require("axios");
 const crypto = require("crypto");
 const Airtable = require("airtable");
@@ -51,6 +52,16 @@ async function getCoachPushTokenByEmail(email) {
     .get();
   if (snap.empty) return null;
   return snap.docs[0].data().expoPushToken || null;
+}
+
+// Jeton push d'un coach désigné par son UID (A7) quand il est connu, sinon par
+// son e-mail : l'UID ne change pas quand le coach change d'adresse.
+async function getCoachPushToken({ uid, email }) {
+  if (coachsDemandes.estUid(uid)) {
+    const snap = await admin.firestore().doc(`coaches/${uid}`).get();
+    if (snap.exists) return snap.get("expoPushToken") || null;
+  }
+  return getCoachPushTokenByEmail(email);
 }
 
 // ===== Règle métier : un club = un seul coach =====
@@ -1207,9 +1218,11 @@ exports.rappelsEvenements = onSchedule({
     const nomBoxeur = `${f["Prénom de mon boxeur"] || ""} ${f["Nom de mon boxeur"] || ""}`.trim();
     const nomAdversaire = `${f["Prénom du boxeur adversaire"] || ""} ${f["Nom du boxeur adversaire"] || ""}`.trim();
 
-    for (const email of [f["Email Coach 1"], f["Email coach 2"]]) {
-      if (!email) continue;
-      const token = await getCoachPushTokenByEmail(email);
+    // Chaque coach par son UID (lien vers sa fiche, A7), sinon par l'e-mail
+    for (const cote of [coachsDemandes.DEMANDE.demandeur, coachsDemandes.DEMANDE.destinataire]) {
+      const cible = coachsDemandes.cibleDuCote(f, cote);
+      if (!cible.uid && !cible.email) continue;
+      const token = await getCoachPushToken(cible);
       await sendPushNotification(
         token,
         '⏰ Combat demain !',
@@ -1271,13 +1284,20 @@ exports.getEvenements = onRequest({
     });
 
     // ── Demandes acceptées (Gala + Sparring) du coach ──
-    // Préfiltre e-mail (n° 20) ; le contrôle exact reste ci-dessous.
+    // Préfiltre UID ou e-mail (n° 20, A7) ; le contrôle exact reste ci-dessous.
+    const moi = coachsDemandes.coachConnecte(auth);
+    const { demandeur, destinataire } = coachsDemandes.DEMANDE;
     const demandesAccepteesRecords = await base("Demandedematch").select({
-      filterByFormula: `AND({Statut} = "Accepté", ${formuleContientEmail(coachEmail, "Email Coach 1", "Email coach 2")})`,
-      fields: ["Affichage combat", "Date souhaitée", "Type combat", "Email Coach 1", "Email coach 2"],
+      filterByFormula: `AND({Statut} = "Accepté", ${coachsDemandes.formuleCoach(moi, [demandeur, destinataire])})`,
+      fields: ["Affichage combat", "Date souhaitée", "Type combat", "Email Coach 1", "Email coach 2", ...coachsDemandes.CHAMPS_DEMANDE],
     }).all();
 
-const combats = demandesAccepteesRecords.map(record => {
+const combats = demandesAccepteesRecords
+      .filter((record) => {
+        const f = record.fields || {};
+        return coachsDemandes.estAuCoach(f, demandeur, moi) || coachsDemandes.estAuCoach(f, destinataire, moi);
+      })
+      .map(record => {
         const f = record.fields || {};
         return {
           id: record.id,
@@ -1289,11 +1309,7 @@ const combats = demandesAccepteesRecords.map(record => {
           emailCoach2: f["Email coach 2"] || "",
         };
       })
-      .filter(c => c.dateRaw)
-      .filter(c =>
-        c.emailCoach1.toLowerCase() === coachEmail.toLowerCase() ||
-        c.emailCoach2.toLowerCase() === coachEmail.toLowerCase()
-      );
+      .filter(c => c.dateRaw);
 
     console.log(`📅 ${combats.length} combats trouvés pour ${coachEmail}`);
 
@@ -1447,15 +1463,21 @@ if (!boxeurId) return res.status(400).json({ error: "boxeurId manquant" });
 // Après — filtre par date uniquement si dateSouhaitee est fournie
 // ── Récupère les demandes actives (En attente + Accepté) ──
 // Seulement les demandes du coach (n° 20) : une paire déjà demandée contient
-// son boxeur, donc la demande vient de lui (coach 1) ou lui est adressée (coach 2).
+// son boxeur, donc la demande vient de lui (demandeur) ou lui est adressée
+// (destinataire), par son UID ou, pour une demande pas encore rattachée, son e-mail (A7).
+const moiDemandes = coachsDemandes.coachConnecte(auth);
 const demandesRecords = await base("Demandedematch").select({
-  filterByFormula: `AND(OR({Statut} = "En attente", {Statut} = "Accepté"), ${formuleContientEmail(coachEmail, "Email Coach 1", "Email coach 2")})`,
-  fields: ["Date souhaitée", "Prénom de mon boxeur", "Nom de mon boxeur", "Prénom du boxeur adversaire", "Nom du boxeur adversaire"],
+  filterByFormula: `AND(OR({Statut} = "En attente", {Statut} = "Accepté"), ${coachsDemandes.formuleCoach(moiDemandes, [coachsDemandes.DEMANDE.demandeur, coachsDemandes.DEMANDE.destinataire])})`,
+  fields: ["Date souhaitée", "Prénom de mon boxeur", "Nom de mon boxeur", "Prénom du boxeur adversaire", "Nom du boxeur adversaire",
+    "Email Coach 1", "Email coach 2", ...coachsDemandes.CHAMPS_DEMANDE],
 }).all();
 
 const pairesDejaDemandeesSet = new Set();
 for (const dem of demandesRecords) {
   const fd = dem.fields || {};
+  // Contrôle exact derrière le préfiltre
+  if (!coachsDemandes.estAuCoach(fd, coachsDemandes.DEMANDE.demandeur, moiDemandes)
+    && !coachsDemandes.estAuCoach(fd, coachsDemandes.DEMANDE.destinataire, moiDemandes)) continue;
   const dateDemande = fd["Date souhaitée"] || "";
 
   // ✅ Si pas de date fournie, on ignore le filtre de date
@@ -1712,6 +1734,35 @@ exports.addDemandeMatch = onRequest({
     }
     const { monId: boxeurId, idAdverse: adversaireId, emailAdverse: emailCoach2 } = [...correspondances.values()][0];
 
+    // ── 3. Fiches Coach des deux côtés (A7, n° 11) : le demandeur est la fiche
+    //       du jeton ; le destinataire, la seule fiche Coach qui porte l'e-mail
+    //       adverse. Sans fiche unique (ou si la lecture échoue), le lien reste
+    //       vide : la demande est créée quand même et l'e-mail sert de secours
+    //       (le script de migration pourra la rattacher plus tard).
+    let ficheDestinataire = null;
+    if (emailCoach2 === auth.email) {
+      ficheDestinataire = { id: auth.coach.id, uid: auth.uid };
+    } else {
+      try {
+        const fiches = await base("Coach").select({
+          filterByFormula: `LOWER(TRIM({Email})) = "${echapperFormule(emailCoach2)}"`,
+          fields: ["Email", "Firebase UID"],
+          maxRecords: 2,
+        }).all();
+        if (fiches.length === 1) {
+          ficheDestinataire = { id: fiches[0].id, uid: String((fiches[0].fields || {})["Firebase UID"] || "") };
+        } else {
+          logger.warn("⚠️ addDemandeMatch : coach destinataire non rattaché", {
+            event: "DEMANDE_DESTINATAIRE_NON_RATTACHE", raison: fiches.length ? "FICHES_MULTIPLES" : "AUCUNE_FICHE",
+          });
+        }
+      } catch (err) {
+        logger.warn("⚠️ addDemandeMatch : coach destinataire non rattaché", {
+          event: "DEMANDE_DESTINATAIRE_NON_RATTACHE", raison: "LECTURE", code: err.statusCode || err.code || null,
+        });
+      }
+    }
+
     const apiKey = process.env.AIRTABLE_SECRET_KEY;
     const baseId = process.env.AIRTABLE_BASE_ID_SECURE;
 
@@ -1744,6 +1795,11 @@ exports.addDemandeMatch = onRequest({
     fields["Mon boxeur"] = [boxeurId];
     fields["Boxeur adversaire"] = [adversaireId];
 
+    // Liens vers les fiches Coach (A7) : c'est par eux que les demandes et les
+    // résultats sont retrouvés, même après un changement d'e-mail.
+    fields["Coach demandeur"] = [auth.coach.id];
+    if (ficheDestinataire) fields["Coach destinataire"] = [ficheDestinataire.id];
+
     const response = await axios.post(
       `https://api.airtable.com/v0/${baseId}/Demandedematch`,
       { fields },
@@ -1751,7 +1807,7 @@ exports.addDemandeMatch = onRequest({
     );
 
     // 🔔 Notification push au coach adverse
-    const token = await getCoachPushTokenByEmail(emailCoach2);
+    const token = await getCoachPushToken({ uid: ficheDestinataire ? ficheDestinataire.uid : "", email: emailCoach2 });
     await sendPushNotification(
       token,
       '🥊 Nouvelle demande de combat',
@@ -1795,9 +1851,11 @@ exports.getDemandesMatch = onRequest({
     const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
       .base(process.env.AIRTABLE_BASE_ID_SECURE);
 
-    // Préfiltre e-mail (n° 20) ; le tri envoyées / reçues reste exact ci-dessous.
+    // Préfiltre UID ou e-mail (n° 20, A7) ; le tri envoyées / reçues reste exact ci-dessous.
+    const moi = coachsDemandes.coachConnecte(auth);
+    const { demandeur, destinataire } = coachsDemandes.DEMANDE;
     const allRecords = await base("Demandedematch").select({
-      filterByFormula: formuleContientEmail(coachEmail, "Email Coach 1", "Email coach 2"),
+      filterByFormula: coachsDemandes.formuleCoach(moi, [demandeur, destinataire]),
       fields: [
         "ID Demande", "Nom de mon boxeur", "Prénom de mon boxeur",
         "Nom du boxeur adversaire", "Prénom du boxeur adversaire",
@@ -1805,6 +1863,7 @@ exports.getDemandesMatch = onRequest({
         "Type combat", "Club du boxeur", "Club boxeur adversaire",
         "Catégorie de poids demandeur", "Catégorie de poids adversaire",
         "Commentaire du refus", "Email Coach 1", "Email coach 2",
+        ...coachsDemandes.CHAMPS_DEMANDE,
       ],
     }).all();
 
@@ -1813,9 +1872,6 @@ exports.getDemandesMatch = onRequest({
 
     for (const record of allRecords) {
       const f = record.fields || {};
-
-      const emailCoach1 = f["Email Coach 1"] || "";
-      const emailCoach2 = f["Email coach 2"] || "";
 
       const demande = {
         id: record.id,
@@ -1837,9 +1893,10 @@ exports.getDemandesMatch = onRequest({
         commentaireRefus: f["Commentaire du refus"] || "",
       };
 
-      if (emailCoach1.toLowerCase() === coachEmail.toLowerCase()) {
+      // Lien vers la fiche Coach s'il est rempli, sinon e-mail (A7)
+      if (coachsDemandes.estAuCoach(f, demandeur, moi)) {
         envoyees.push(demande);
-      } else if (emailCoach2.toLowerCase() === coachEmail.toLowerCase()) {
+      } else if (coachsDemandes.estAuCoach(f, destinataire, moi)) {
         recues.push(demande);
       }
     }
@@ -1876,7 +1933,8 @@ exports.updateDemandeMatch = onRequest({
       return res.status(400).json({ error: "statut invalide (Accepté ou Refusé attendu)" });
     }
 
-    // Seul le coach destinataire (Email coach 2) peut accepter ou refuser.
+    // Seul le coach destinataire peut accepter ou refuser : lien « Coach
+    // destinataire » s'il est rempli, sinon « Email coach 2 » (A7).
     let demande;
     try {
       demande = await base("Demandedematch").find(demandeId);
@@ -1885,7 +1943,7 @@ exports.updateDemandeMatch = onRequest({
       throw findError;
     }
     const fDemande = demande.fields || {};
-    if (emailDeChamp(fDemande["Email coach 2"]) !== auth.email) {
+    if (!coachsDemandes.estAuCoach(fDemande, coachsDemandes.DEMANDE.destinataire, coachsDemandes.coachConnecte(auth))) {
       return res.status(403).json({ error: "Seul le coach destinataire peut répondre à cette demande" });
     }
 
@@ -1911,12 +1969,12 @@ exports.updateDemandeMatch = onRequest({
        // 🔔 Notification push au coach demandeur (fiche déjà lue ci-dessus)
    try {
      const f = fDemande;
-     const emailCoach1 = f["Email Coach 1"] || "";
+     const cibleDemandeur = coachsDemandes.cibleDuCote(f, coachsDemandes.DEMANDE.demandeur);
      const nomBoxeur = `${f["Prénom de mon boxeur"] || ""} ${f["Nom de mon boxeur"] || ""}`.trim();
      const nomAdversaire = `${f["Prénom du boxeur adversaire"] || ""} ${f["Nom du boxeur adversaire"] || ""}`.trim();
 
-     if (emailCoach1) {
-       const token = await getCoachPushTokenByEmail(emailCoach1);
+     if (cibleDemandeur.uid || cibleDemandeur.email) {
+       const token = await getCoachPushToken(cibleDemandeur);
        const title = statut === "Accepté" ? "✅ Demande acceptée" : "❌ Demande refusée";
        const body = statut === "Accepté"
          ? `${nomBoxeur} vs ${nomAdversaire} — combat confirmé !`
@@ -1976,13 +2034,18 @@ exports.getNotifications = onRequest({
     // « Date souhaitée (format) » et « Date et heure » lus plus bas n'existent
     // pas dans Demandedematch : ils ne sont pas demandés (Airtable refuserait
     // un nom de champ inconnu) et restent vides, comme avant.
+    // Coach reconnu par son UID (lien vers sa fiche) ou, pour une demande pas
+    // encore rattachée, par son e-mail (A7).
+    const moi = coachsDemandes.coachConnecte(auth);
+    const { demandeur, destinataire } = coachsDemandes.DEMANDE;
     const demandesRecords = await base("Demandedematch").select({
-      filterByFormula: `AND(OR({Statut} = "En attente", {Statut} = "Accepté", {Statut} = ""), ${formuleContientEmail(coachEmail, "Email Coach 1", "Email coach 2")})`,
+      filterByFormula: `AND(OR({Statut} = "En attente", {Statut} = "Accepté", {Statut} = ""), ${coachsDemandes.formuleCoach(moi, [demandeur, destinataire])})`,
       fields: [
         "Email Coach 1", "Email coach 2", "Statut",
         "Nom de mon boxeur", "Prénom de mon boxeur",
         "Nom du boxeur adversaire", "Prénom du boxeur adversaire",
         "Date demande", "Date souhaitée",
+        ...coachsDemandes.CHAMPS_DEMANDE,
       ],
     }).all();
 const now = new Date();
@@ -1994,6 +2057,9 @@ const now = new Date();
           id: record.id,
           emailCoach1: f["Email Coach 1"] || "",
           emailCoach2: f["Email coach 2"] || "",
+          // Rôle du coach, retiré de la réponse plus bas
+          _demandeur: coachsDemandes.estAuCoach(f, demandeur, moi),
+          _destinataire: coachsDemandes.estAuCoach(f, destinataire, moi),
           statut: f["Statut"] || "En attente",
           nomBoxeur: f["Nom de mon boxeur"] || "",
           prenomBoxeur: f["Prénom de mon boxeur"] || "",
@@ -2015,13 +2081,10 @@ const now = new Date();
         }
         return false;
       })
-      .filter((d) =>
-        d.emailCoach1.toLowerCase() === coachEmail.toLowerCase() ||
-        d.emailCoach2.toLowerCase() === coachEmail.toLowerCase()
-      )
-      .map((d) => ({
+      .filter((d) => d._demandeur || d._destinataire)
+      .map(({ _demandeur, _destinataire, ...d }) => ({
         ...d,
-        type: d.emailCoach2.toLowerCase() === coachEmail.toLowerCase() ? 'recue' : 'envoyee',
+        type: _destinataire ? 'recue' : 'envoyee',
       }));
 
     // ── Boxeurs (validés + en attente + refusés) ──
@@ -2138,13 +2201,16 @@ exports.getCombatsATraiter = onRequest({
 
     const now = new Date();
 
-    // Préfiltre e-mail (n° 20) ; le contrôle exact reste ci-dessous.
+    // Préfiltre UID ou e-mail (n° 20, A7) ; le contrôle exact reste ci-dessous.
+    const moi = coachsDemandes.coachConnecte(auth);
+    const { A: coteA, B: coteB } = coachsDemandes.RESULTAT;
     const records = await base("Résultats").select({
-      filterByFormula: formuleContientEmail(coachEmail, "Email coach A", "Email coach B"),
+      filterByFormula: coachsDemandes.formuleCoach(moi, [coteA, coteB]),
       fields: [
         "Combattants + date ", "Date du combat", "Type de combat", "Statut",
         "Email coach A", "Email coach B", "Boxeur A ", "Boxeur B",
         "Score saisi par Coach A", "Score saisi par Coach B",
+        ...coachsDemandes.CHAMPS_RESULTAT,
       ],
     }).all();
 
@@ -2157,6 +2223,9 @@ exports.getCombatsATraiter = onRequest({
           dateCombat: f["Date du combat"] || "",
           typeCombat: f["Type de combat"] || "",
           statut: f["Statut"] || "",
+          // Côtés du coach, retirés de la réponse plus bas (A7)
+          _estA: coachsDemandes.estAuCoach(f, coteA, moi),
+          _estB: coachsDemandes.estAuCoach(f, coteB, moi),
           emailCoachA: Array.isArray(f["Email coach A"]) ? (f["Email coach A"][0] || "") : (f["Email coach A"] || ""),
 emailCoachB: Array.isArray(f["Email coach B"]) ? (f["Email coach B"][0] || "") : (f["Email coach B"] || ""),
         // Le champ lookup s'appelle "Boxeur A " (espace final) dans Airtable
@@ -2167,8 +2236,8 @@ boxeurB: Array.isArray(f["Boxeur B"]) ? (f["Boxeur B"][0]?.name || f["Boxeur B"]
         };
       })
       .filter((c) => {
-        const isCoachA = c.emailCoachA.toLowerCase() === coachEmail.toLowerCase();
-        const isCoachB = c.emailCoachB.toLowerCase() === coachEmail.toLowerCase();
+        const isCoachA = c._estA;
+        const isCoachB = c._estB;
         if (!isCoachA && !isCoachB) return false;
 
         // Déjà saisi par ce coach ?
@@ -2181,9 +2250,9 @@ boxeurB: Array.isArray(f["Boxeur B"]) ? (f["Boxeur B"][0]?.name || f["Boxeur B"]
         dateLimite.setHours(dateLimite.getHours() + 8);
         return dateLimite <= now;
       })
-      .map((c) => ({
+      .map(({ _estA, _estB, ...c }) => ({
         ...c,
-        role: c.emailCoachA.toLowerCase() === coachEmail.toLowerCase() ? 'A' : 'B',
+        role: _estA ? 'A' : 'B',
       }));
 
     return res.status(200).json({ success: true, combatsATraiter });
@@ -2225,8 +2294,10 @@ exports.submitResultatCombat = onRequest({
       throw findError;
     }
     const fResultat = resultat.fields || {};
-    const estCoachA = emailDeChamp(fResultat["Email coach A"]) === auth.email;
-    const estCoachB = emailDeChamp(fResultat["Email coach B"]) === auth.email;
+    // UID du coach (via la demande liée) s'il est connu, sinon e-mail (A7)
+    const moi = coachsDemandes.coachConnecte(auth);
+    const estCoachA = coachsDemandes.estAuCoach(fResultat, coachsDemandes.RESULTAT.A, moi);
+    const estCoachB = coachsDemandes.estAuCoach(fResultat, coachsDemandes.RESULTAT.B, moi);
     let role;
     if (estCoachA && estCoachB) {
       // Combat entre deux boxeurs du même coach : les deux côtés lui appartiennent,
@@ -2444,10 +2515,12 @@ exports.getDashboardStats = onRequest({
       idsBoxeursClub = new Set(Array.isArray(boxeursLies) ? boxeursLies : []);
     }
 
-    // Préfiltre e-mail (n° 20) ; le contrôle exact reste ci-dessous.
+    // Préfiltre UID ou e-mail (n° 20, A7) ; le contrôle exact reste ci-dessous.
+    const moi = coachsDemandes.coachConnecte(auth);
     const records = await base("Résultats").select({
-      filterByFormula: formuleContientEmail(coachEmail, "Email coach A", "Email coach B"),
+      filterByFormula: coachsDemandes.formuleCoach(moi, [coachsDemandes.RESULTAT.A, coachsDemandes.RESULTAT.B]),
       fields: [
+        ...coachsDemandes.CHAMPS_RESULTAT,
         "Email coach A", "Email coach B", "Boxeur A ", "Boxeur B",
         "Résultat Coach A", "Résultat Coach B",
         "Score Boxeur A", "Score Boxeur B",
@@ -2467,10 +2540,8 @@ exports.getDashboardStats = onRequest({
     for (const record of records) {
       const f = record.fields || {};
 
-      const emailCoachA = extractStr(f["Email coach A"]).toLowerCase();
-      const emailCoachB = extractStr(f["Email coach B"]).toLowerCase();
-      const isCoachA = emailCoachA === coachEmail.toLowerCase();
-      const isCoachB = emailCoachB === coachEmail.toLowerCase();
+      const isCoachA = coachsDemandes.estAuCoach(f, coachsDemandes.RESULTAT.A, moi);
+      const isCoachB = coachsDemandes.estAuCoach(f, coachsDemandes.RESULTAT.B, moi);
 
       if (!isCoachA && !isCoachB) continue;
 
@@ -2576,10 +2647,12 @@ exports.getHistoriqueCombats = onRequest({
     // est supprimée : ce total n'était pas renvoyé, et il valait toujours 0
     // (la table Boxeurs n'a pas de champ « Liaison vers Coach »).
 
-    // Préfiltre e-mail (n° 20) ; le contrôle exact reste ci-dessous.
+    // Préfiltre UID ou e-mail (n° 20, A7) ; le contrôle exact reste ci-dessous.
+    const coachMoi = coachsDemandes.coachConnecte(auth);
     const records = await base("Résultats").select({
-      filterByFormula: formuleContientEmail(coachEmail, "Email coach A", "Email coach B"),
+      filterByFormula: coachsDemandes.formuleCoach(coachMoi, [coachsDemandes.RESULTAT.A, coachsDemandes.RESULTAT.B]),
       fields: [
+        ...coachsDemandes.CHAMPS_RESULTAT,
         "Email coach A", "Email coach B", "Combattants + date ", "Date du combat",
         "Type de combat", "Statut",
         "Résultat Coach A", "Résultat Coach B",
@@ -2595,10 +2668,8 @@ exports.getHistoriqueCombats = onRequest({
     for (const record of records) {
       const f = record.fields || {};
 
-      const emailCoachA = extractStr(f["Email coach A"]).toLowerCase();
-      const emailCoachB = extractStr(f["Email coach B"]).toLowerCase();
-      const isCoachA = emailCoachA === coachEmail.toLowerCase();
-      const isCoachB = emailCoachB === coachEmail.toLowerCase();
+      const isCoachA = coachsDemandes.estAuCoach(f, coachsDemandes.RESULTAT.A, coachMoi);
+      const isCoachB = coachsDemandes.estAuCoach(f, coachsDemandes.RESULTAT.B, coachMoi);
 
       if (!isCoachA && !isCoachB) continue;
 
@@ -2939,11 +3010,13 @@ exports.checkConflitBoxeur = onRequest({
     const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
       .base(process.env.AIRTABLE_BASE_ID_SECURE);
 
-    // Seulement les demandes envoyées par ce coach (préfiltre e-mail, n° 20) ;
-    // le contrôle exact reste ci-dessous.
+    // Seulement les demandes envoyées par ce coach (préfiltre UID ou e-mail,
+    // n° 20, A7) ; le contrôle exact reste ci-dessous.
+    const moi = coachsDemandes.coachConnecte(auth);
+    const { demandeur } = coachsDemandes.DEMANDE;
     const records = await base("Demandedematch").select({
-      filterByFormula: `AND(OR({Statut} = "En attente", {Statut} = "Accepté"), ${formuleContientEmail(coachEmail, "Email Coach 1")})`,
-      fields: ["Date souhaitée", "Email Coach 1", "Prénom de mon boxeur", "Nom de mon boxeur", "Statut"],
+      filterByFormula: `AND(OR({Statut} = "En attente", {Statut} = "Accepté"), ${coachsDemandes.formuleCoach(moi, [demandeur])})`,
+      fields: ["Date souhaitée", "Email Coach 1", "Prénom de mon boxeur", "Nom de mon boxeur", "Statut", "Coach demandeur", "UID coach demandeur"],
     }).all();
 
     let conflit = null;
@@ -2953,11 +3026,10 @@ exports.checkConflitBoxeur = onRequest({
       const dateDemande = f["Date souhaitée"] || "";
       if (!dateDemande || !dateDemande.startsWith(date)) continue;
 
-      const emailCoach1 = (f["Email Coach 1"] || "").toLowerCase();
       const boxeurNomDemande = normalizeNom(`${f["Prénom de mon boxeur"] || ""} ${f["Nom de mon boxeur"] || ""}`);
 
       // Le boxeur en question est-il "mon boxeur" sur une autre demande de ce coach à cette date ?
-      const estMonBoxeur = emailCoach1 === coachEmail.toLowerCase() && boxeurNomDemande === monBoxeurNormalized;
+      const estMonBoxeur = coachsDemandes.estAuCoach(f, demandeur, moi) && boxeurNomDemande === monBoxeurNormalized;
 
       if (!estMonBoxeur) continue;
 

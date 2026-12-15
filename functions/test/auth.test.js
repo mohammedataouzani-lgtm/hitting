@@ -1266,6 +1266,133 @@ async function test(name, f) {
     assert.strictEqual(calls.filter((c) => ["select", "update"].includes(c.op)).length, 0);
   });
 
+  // --- A7 (n° 11) : demandes et résultats rattachés aux fiches Coach ---
+  const pushes = () => calls.filter((c) => c.op === "axios.post" && c.url.includes("exp.host")).map((c) => c.body.to);
+  // Demande d'Alice à Bob reliée aux deux fiches, acceptée, avec son résultat
+  function relier() {
+    Object.assign(tables.Demandedematch[0].fields, {
+      "Coach demandeur": [COACH_ALICE], "UID coach demandeur": ["uidAlice"],
+      "Coach destinataire": [COACH_BOB], "UID coach destinataire": ["uidBob"],
+      Statut: "Accepté", "Date souhaitée": "2099-01-10T18:00:00.000Z", "Affichage combat": "Dupont VS Benali",
+      "Prénom de mon boxeur": "Jean Pierre", "Nom de mon boxeur": "Dupont", "Prénom du boxeur adversaire": "Karim", "Nom du boxeur adversaire": "Benali",
+    });
+    Object.assign(tables["Résultats"][0].fields, {
+      "UID coach A": ["uidAlice"], "UID coach B": ["uidBob"], "Demande de match": [DEMANDE],
+      "Date du combat": "2026-11-01", "Résultat Coach A": "Victoire",
+    });
+  }
+  // Changement d'adresse complet (Auth et fiche Coach), demandes et résultats
+  // gardant l'ancienne adresse dans leurs champs texte
+  const changerAdresse = (ficheId, email) => { tables.Coach.find((c) => c.id === ficheId).fields.Email = email; };
+
+  await test("A7 : addDemandeMatch → liens Coach demandeur et destinataire remplis, e-mails toujours écrits", async () => {
+    const r = await call("addDemandeMatch", "tok-alice", { boxeurId: BOX_ALICE, adversaireId: BOX_BOB });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    const f = demandeCreee();
+    assert.deepStrictEqual(f["Coach demandeur"], [COACH_ALICE]);
+    assert.deepStrictEqual(f["Coach destinataire"], [COACH_BOB]);
+    assert.strictEqual(f["Email Coach 1"], "alice@club.fr");
+    assert.strictEqual(f["Email coach 2"], "bob@club.fr");
+  });
+  await test("A7 : addDemandeMatch, e-mail adverse sur deux fiches → demande créée sans lien destinataire, avertissement sans e-mail", async () => {
+    tables.Coach.push({ id: ID(9), fields: { Email: "BOB@club.fr" } });
+    const r = await call("addDemandeMatch", "tok-alice", { boxeurId: BOX_ALICE, adversaireId: BOX_BOB });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    const f = demandeCreee();
+    assert.ok(!("Coach destinataire" in f), JSON.stringify(f));
+    assert.deepStrictEqual(f["Coach demandeur"], [COACH_ALICE]);
+    const avert = journal("warn");
+    assert.ok(avert.includes("FICHES_MULTIPLES") && !avert.includes("@"), avert);
+  });
+  await test("A7 : notification d'une nouvelle demande envoyée par l'UID du destinataire", async () => {
+    firestoreDocs["coaches/uidBob"] = { email: "bob.nouveau@club.fr", expoPushToken: "jeton-bob" };
+    await call("addDemandeMatch", "tok-alice", { boxeurId: BOX_ALICE, adversaireId: BOX_BOB });
+    assert.deepStrictEqual(pushes(), ["jeton-bob"]);
+  });
+  await test("A7 : après un changement d'e-mail, Alice retrouve demandes, notifications, calendrier, combats, historique, stats et conflits", async () => {
+    relier();
+    changerAdresse(COACH_ALICE, "alice.nouvelle@club.fr");
+    const t = "tok-alice-nouvelle";
+    const d = await call("getDemandesMatch", t);
+    assert.deepStrictEqual(d.body.envoyees.map((x) => x.id), [DEMANDE], JSON.stringify(d.body));
+    const n = await call("getNotifications", t);
+    assert.deepStrictEqual(n.body.demandesEnAttente.map((x) => [x.id, x.type]), [[DEMANDE, "envoyee"]], JSON.stringify(n.body));
+    assert.ok(!("_demandeur" in n.body.demandesEnAttente[0]), "champ interne renvoyé");
+    const e = await call("getEvenements", t);
+    assert.deepStrictEqual(e.body.combats.map((x) => x.id), [DEMANDE], JSON.stringify(e.body));
+    const c = await call("getCombatsATraiter", t);
+    assert.deepStrictEqual(c.body.combatsATraiter.map((x) => [x.id, x.role]), [[RESULTAT, "A"]], JSON.stringify(c.body));
+    assert.ok(!("_estA" in c.body.combatsATraiter[0]), "champ interne renvoyé");
+    const h = await call("getHistoriqueCombats", t);
+    assert.deepStrictEqual(h.body.combats.map((x) => [x.id, x.resultat]), [[RESULTAT, "Victoire"]], JSON.stringify(h.body));
+    const s = await call("getDashboardStats", t);
+    assert.strictEqual(s.body.stats.totalWins, 1, JSON.stringify(s.body));
+    const k = await call("checkConflitBoxeur", t, {}, {}, { nom: "Dupont", prenom: "Jean Pierre", date: "2099-01-10" });
+    assert.strictEqual(k.body.conflit, "confirme", JSON.stringify(k.body));
+    const sub = await call("submitResultatCombat", t, { resultatId: RESULTAT, gagnant: "monBoxeur" });
+    assert.strictEqual(sub.statusCode, 200, JSON.stringify(sub.body));
+    assert.ok("Résultat Coach A" in calls.find((x) => x.op === "axios.patch").body.fields);
+  });
+  await test("A7 : après un changement d'e-mail, Bob répond à la demande ; Alice est notifiée par son UID", async () => {
+    relier();
+    tables.Demandedematch[0].fields.Statut = "En attente";
+    changerAdresse(COACH_BOB, "bob.nouveau@club.fr");
+    firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr", expoPushToken: "jeton-alice" };
+    const r = await call("updateDemandeMatch", "tok-bob-nouveau", { demandeId: DEMANDE, statut: "Accepté" });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.deepStrictEqual(pushes(), ["jeton-alice"]);
+  });
+  await test("A7 : lien rempli prioritaire — l'ancienne adresse de Bob, reprise par un autre compte, ne donne accès à rien", async () => {
+    relier();
+    tables.Demandedematch[0].fields.Statut = "En attente";
+    changerAdresse(COACH_BOB, "bob.nouveau@club.fr");
+    TOKENS["tok-repreneur"] = { uid: "uidRepreneur", email: "bob@club.fr", email_verified: true };
+    tables.Coach.push({ id: ID(9), fields: { Email: "bob@club.fr", "Firebase UID": "uidRepreneur" } });
+    try {
+      const t = "tok-repreneur";
+      assert.strictEqual((await call("updateDemandeMatch", t, { demandeId: DEMANDE, statut: "Accepté" })).statusCode, 403);
+      assert.strictEqual((await call("submitResultatCombat", t, { resultatId: RESULTAT, gagnant: "monBoxeur" })).statusCode, 403);
+      assert.deepStrictEqual((await call("getDemandesMatch", t)).body.recues, []);
+      assert.deepStrictEqual((await call("getHistoriqueCombats", t)).body.combats, []);
+      assert.deepStrictEqual((await call("getNotifications", t)).body.demandesEnAttente, []);
+      assert.deepStrictEqual((await call("getEvenements", t)).body.combats, []);
+    } finally { delete TOKENS["tok-repreneur"]; }
+  });
+  await test("A7 : demande reliée d'un seul côté → l'autre côté reconnu par l'e-mail, comme avant", async () => {
+    Object.assign(tables.Demandedematch[0].fields, { "Coach demandeur": [COACH_ALICE], "UID coach demandeur": ["uidAlice"] });
+    assert.strictEqual((await call("updateDemandeMatch", "tok-bob", { demandeId: DEMANDE, statut: "Accepté" })).statusCode, 200);
+    assert.strictEqual((await call("updateDemandeMatch", "tok-alice", { demandeId: DEMANDE, statut: "Accepté" })).statusCode, 403);
+  });
+  await test("A7 : getMatchsPossibles → une demande d'un autre coach (e-mail contenant le sien) ne masque plus un match", async () => {
+    tables.Demandedematch[0].fields = {
+      "Email Coach 1": "ba@club.fr", "Email coach 2": "x@club.fr", Statut: "En attente",
+      "Prénom de mon boxeur": "Jean Pierre", "Nom de mon boxeur": "Dupont", "Prénom du boxeur adversaire": "Karim", "Nom du boxeur adversaire": "Benali",
+    };
+    tables.Coach.find((c) => c.id === COACH_ALICE).fields.Email = "a@club.fr";
+    TOKENS["tok-a"] = { uid: "uidAlice", email: "a@club.fr", email_verified: true };
+    tables["Matchs possibles"][0].fields["Email coach 1"] = ["a@club.fr"];
+    try {
+      const r = await call("getMatchsPossibles", "tok-a", {}, {}, { boxeurId: BOX_ALICE });
+      assert.deepStrictEqual(r.body.matchs.map((m) => m.adversaireId), [BOX_BOB], JSON.stringify(r.body));
+    } finally { delete TOKENS["tok-a"]; }
+  });
+  await test("A7 : rappels de la veille envoyés par l'UID de chaque coach", async () => {
+    relier();
+    firestoreDocs["coaches/uidAlice"] = { expoPushToken: "jeton-alice" };
+    firestoreDocs["coaches/uidBob"] = { expoPushToken: "jeton-bob" };
+    calls.length = 0;
+    console.log = () => {};
+    try { await fns.rappelsEvenements({}); } finally { console.log = consoleLog; }
+    assert.deepStrictEqual(pushes(), ["jeton-alice", "jeton-bob"]);
+  });
+  await test("A7 : préfiltre — UID du jeton et e-mail, sur les deux côtés", async () => {
+    await call("getDemandesMatch", "tok-alice");
+    const s = calls.find((c) => c.op === "select" && c.table === "Demandedematch");
+    for (const morceau of ['FIND("uidAlice", {UID coach demandeur} & "")', 'FIND("uidAlice", {UID coach destinataire} & "")', 'FIND("alice@club.fr", LOWER({Email coach 2} & ""))']) {
+      assert.ok(s.opts.filterByFormula.includes(morceau), s.opts.filterByFormula);
+    }
+  });
+
   console.log("\nMesure A5 (n° 20) — données d'Alice + " + AUTRES + " lignes d'autres coachs par table :");
   console.log(mesures.map((m) => "  " + m).join("\n") + "\n");
   console.log(results.join("\n"));
