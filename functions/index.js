@@ -121,6 +121,32 @@ async function retrouverCoachParUid(base, uid, emailJeton) {
   return fiche;
 }
 
+// L'e-mail du jeton a-t-il été vérifié ? Le jeton fige email_verified au moment
+// où il est émis : juste après verifyEmailCode, l'app (1.0.5) envoie encore un
+// jeton avec false, sans le rafraîchir. On relit alors le compte Firebase Auth,
+// et on n'accepte que si l'adresse vérifiée est bien celle du jeton.
+// Une erreur Auth autre que « compte introuvable » remonte (→ 500 chez l'appelant).
+async function emailEstVerifie(decoded) {
+  if (decoded.email_verified === true) return true;
+  const emailJeton = String(decoded.email || "").trim().toLowerCase();
+  if (!emailJeton) return false;
+  let utilisateur;
+  try {
+    utilisateur = await admin.auth().getUser(decoded.uid);
+  } catch (err) {
+    if (err.code === "auth/user-not-found") return false;
+    throw err;
+  }
+  return utilisateur.emailVerified === true
+    && String(utilisateur.email || "").trim().toLowerCase() === emailJeton;
+}
+
+const refuserEmailNonVerifie = (res) => res.status(403).json({
+  success: false,
+  code: "EMAIL_NON_VERIFIE",
+  error: "Votre adresse e-mail n'a pas été vérifiée.",
+});
+
 // Vérifie le jeton et retrouve la fiche Coach Airtable correspondant à son e-mail,
 // ou à défaut à son uid (voir retrouverCoachParUid).
 // En cas d'échec, envoie la réponse (401 / 403 / 500) et retourne null :
@@ -129,7 +155,10 @@ async function retrouverCoachParUid(base, uid, emailJeton) {
 // ficheObligatoire = false et qu'aucune fiche n'existe.
 // `email` est celui de la fiche Coach quand elle est trouvée par le repli : les
 // appelants le comparent aux e-mails stockés dans Airtable (demandes, résultats).
-async function authentifierCoach(req, res, base, { ficheObligatoire = true } = {}) {
+// Un e-mail non vérifié est refusé (403 EMAIL_NON_VERIFIE). Avec
+// emailNonVerifieAccepte (suppression de compte seulement), il passe, mais
+// sans lecture Airtable : coach = null et emailVerifie = false.
+async function authentifierCoach(req, res, base, { ficheObligatoire = true, emailNonVerifieAccepte = false } = {}) {
   const authorizationHeader = req.headers.authorization || "";
   if (!authorizationHeader.startsWith("Bearer ")) {
     res.status(401).json({ success: false, error: "Non autorisé" });
@@ -149,6 +178,23 @@ async function authentifierCoach(req, res, base, { ficheObligatoire = true } = {
   if (!email) {
     res.status(403).json({ success: false, error: "Aucun e-mail associé à ce compte" });
     return null;
+  }
+
+  let emailVerifie;
+  try {
+    emailVerifie = await emailEstVerifie(decoded);
+  } catch (err) {
+    console.error("❌ authentifierCoach: lecture du compte Auth impossible:", err.message);
+    res.status(500).json({ success: false, error: "Erreur interne du serveur" });
+    return null;
+  }
+  if (!emailVerifie) {
+    if (!emailNonVerifieAccepte) {
+      refuserEmailNonVerifie(res);
+      return null;
+    }
+    // Adresse non prouvée : on ne cherche aucune fiche Coach avec elle.
+    return { uid, email, authTime: decoded.auth_time || 0, coach: null, emailVerifie: false };
   }
 
   let records;
@@ -200,6 +246,7 @@ async function authentifierCoach(req, res, base, { ficheObligatoire = true } = {
     email: emailCoach,
     authTime: decoded.auth_time || 0,
     coach: coach ? { id: coach.id, fields: coach.fields || {} } : null,
+    emailVerifie: true,
   };
 }
 
@@ -263,6 +310,8 @@ exports.registerCoach = onRequest({
   try {
     const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
     const uid = decoded.uid;
+    // Le code reçu par e-mail (verifyEmailCode) doit avoir été validé avant.
+    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
 
     const { firstName, lastName, telephone, numeroLicence, clubId } = req.body || {};
     if (!clubId || !/^rec[A-Za-z0-9]{14}$/.test(clubId)) {
@@ -455,6 +504,7 @@ exports.getCoachProfile = onRequest({
     if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ success: false, error: 'Token manquant' });
     const token = authHeader.split('Bearer ')[1].trim();
     const decoded = await admin.auth().verifyIdToken(token);
+    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
     const uid = decoded.uid;
     const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
     if (!coachDoc.exists) return res.status(404).json({ success: false, error: 'Coach non trouvé dans Firestore' });
@@ -484,7 +534,11 @@ exports.deleteCoachAccount = onRequest({
     const base = creerBaseAirtable();
     // ficheObligatoire: false : un coach sans fiche Airtable (synchro échouée)
     // doit quand même pouvoir supprimer son compte Firebase.
-    const auth = await authentifierCoach(req, res, base, { ficheObligatoire: false });
+    // emailNonVerifieAccepte : un compte non vérifié peut se supprimer, mais
+    // authentifierCoach ne lui associe alors aucune fiche (coach = null) : seuls
+    // son compte Auth et coaches/{uid} sont supprimés, jamais de données Airtable
+    // retrouvées par une adresse qu'il n'a pas prouvée.
+    const auth = await authentifierCoach(req, res, base, { ficheObligatoire: false, emailNonVerifieAccepte: true });
     if (!auth) return;
     const uid = auth.uid;
     // Identifiant Airtable tiré de la fiche retrouvée par l'e-mail du jeton,
@@ -575,6 +629,9 @@ exports.retrouverEmailOublie = onRequest({}, async (req, res) => {
 // nouvelle adresse après le succès.
 const EMAIL_REGEX = /^[^\s@"\\]+@[^\s@"\\]+\.[^\s@"\\]+$/;
 const DELAI_REAUTH_SECONDES = 5 * 60;
+// Changement d'e-mail fermé en production (aucune variable définie). Les tests
+// l'ouvrent avec CHANGEMENT_EMAIL_OUVERT=1 pour continuer à couvrir le code.
+const changementEmailOuvert = () => process.env.CHANGEMENT_EMAIL_OUVERT === "1";
 
 exports.changerEmailCoach = onRequest({
   secrets: ["AIRTABLE_SECRET_KEY", "AIRTABLE_BASE_ID_SECURE"]
@@ -592,6 +649,17 @@ exports.changerEmailCoach = onRequest({
     const auth = await authentifierCoach(req, res, base, { ficheObligatoire: false });
     if (!auth) return;
     const { uid } = auth;
+
+    // Fermé tant que l'app ne sait pas faire vérifier la nouvelle adresse
+    // (1.0.6) : le changement remet emailVerified à false, ce qui couperait
+    // l'accès du coach. Le code ci-dessous reste prêt pour la réouverture.
+    if (!changementEmailOuvert()) {
+      return res.status(403).json({
+        success: false,
+        code: "CHANGEMENT_EMAIL_INDISPONIBLE",
+        error: "Le changement d'adresse sera bientôt disponible. En attendant, contactez-nous : hitting.contact@gmail.com",
+      });
+    }
 
     if (Date.now() / 1000 - auth.authTime > DELAI_REAUTH_SECONDES) {
       return res.status(401).json({ success: false, code: "REAUTH_REQUISE", error: "Reconnectez-vous avant de changer d'e-mail" });
@@ -834,6 +902,7 @@ exports.resoumettreBoxeur = onRequest({
   if (!authorizationHeader || !authorizationHeader.startsWith("Bearer ")) return res.status(401).json({ error: "Non autorisé" });
   try {
     const decodedToken = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    if (!(await emailEstVerifie(decodedToken))) return refuserEmailNonVerifie(res);
     const firebaseUID = decodedToken.uid;
     const { boxeurId, nom, prenom, dateNaissance, sexe, categoriePoids, poids, niveau, numeroLicence, photoLicenceBase64, photoBoxeurBase64, victoires, defaites, nuls, ko } = req.body || {};
     if (!boxeurId || typeof boxeurId !== "string") return res.status(400).json({ error: "boxeurId manquant" });
@@ -913,6 +982,7 @@ exports.addEvenement = onRequest({
   
   try {
     const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
     const firebaseUID = decoded.uid;
 
   
@@ -928,8 +998,11 @@ exports.addEvenement = onRequest({
 
     if (!titre) return res.status(400).json({ error: "Le titre est obligatoire" });
 
+    // Seul un coach inscrit publie : l'événement part « A venir », donc
+    // directement sur hitting.fr via getEvenementsPublics.
     const coachDoc = await admin.firestore().doc(`coaches/${firebaseUID}`).get();
-    const clubId = coachDoc.exists ? coachDoc.data()?.clubId : null;
+    if (!coachDoc.exists) return res.status(403).json({ success: false, code: "COACH_NON_INSCRIT", error: "Seul un coach inscrit peut publier un événement." });
+    const clubId = coachDoc.data()?.clubId || null;
 
     const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 }).base(process.env.AIRTABLE_BASE_ID_SECURE);
 
@@ -1014,6 +1087,7 @@ exports.getEvenements = onRequest({
 
   try {
     const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
     const uid = decoded.uid;
 
     // ✅ Récupère l'email du coach pour filtrer ses combats
@@ -1200,6 +1274,7 @@ exports.getMatchsPossibles = onRequest({
 
   try {
     const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
     const uid = decoded.uid;
 
     const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
@@ -1559,6 +1634,7 @@ exports.getDemandesMatch = onRequest({
 
   try {
     const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
     const uid = decoded.uid;
 
     const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
@@ -1715,6 +1791,7 @@ exports.getNotifications = onRequest({
 
   try {
     const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
     const uid = decoded.uid;
 
     const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
@@ -1839,6 +1916,7 @@ exports.markNotificationsSeen = onRequest({
 
   try {
     const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
     const uid = decoded.uid;
 
     await admin.firestore().doc(`coaches/${uid}`).update({
@@ -1870,6 +1948,7 @@ exports.getCombatsATraiter = onRequest({
 
   try {
     const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
     const uid = decoded.uid;
 
     const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
@@ -2144,6 +2223,7 @@ exports.getDashboardStats = onRequest({
 
   try {
     const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
     const uid = decoded.uid;
 
     const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
@@ -2276,6 +2356,7 @@ exports.getHistoriqueCombats = onRequest({
 
   try {
     const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
     const uid = decoded.uid;
 
     const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
@@ -2524,6 +2605,7 @@ exports.checkConflitBoxeur = onRequest({
 
   try {
     const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
+    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
     const uid = decoded.uid;
 
     const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();

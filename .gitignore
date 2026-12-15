@@ -42,3 +42,7 @@ yarn-error.*
 /ios
 /android
 .env
+
+# exports Firebase (hachages de mots de passe, données personnelles)
+utilisateurs.json
+*-export*.json

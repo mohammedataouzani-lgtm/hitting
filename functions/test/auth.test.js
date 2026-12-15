@@ -13,42 +13,61 @@ const assert = require("assert");
 
 // ---------- Données simulées ----------
 const TOKENS = {
-  "tok-alice": { uid: "uidAlice", email: "alice@club.fr" },
-  "tok-bob": { uid: "uidBob", email: "bob@club.fr" },
-  "tok-orphan": { uid: "uidOrphan", email: "orphan@club.fr" },
+  "tok-alice": { uid: "uidAlice", email: "alice@club.fr", email_verified: true },
+  "tok-bob": { uid: "uidBob", email: "bob@club.fr", email_verified: true },
+  "tok-orphan": { uid: "uidOrphan", email: "orphan@club.fr", email_verified: true },
   // E-mail changé dans Firebase Auth mais pas dans Airtable
-  "tok-alice-nouvelle": { uid: "uidAlice", email: "alice.nouvelle@club.fr" },
-  "tok-bob-nouveau": { uid: "uidBob", email: "bob.nouveau@club.fr" },
+  "tok-alice-nouvelle": { uid: "uidAlice", email: "alice.nouvelle@club.fr", email_verified: true },
+  "tok-bob-nouveau": { uid: "uidBob", email: "bob.nouveau@club.fr", email_verified: true },
   // Réauthentifiés à l'instant (auth_time récent)
-  "tok-alice-recent": { uid: "uidAlice", email: "alice@club.fr", auth_time: Math.floor(Date.now() / 1000) },
-  "tok-orphan-recent": { uid: "uidOrphan", email: "orphan@club.fr", auth_time: Math.floor(Date.now() / 1000) },
+  "tok-alice-recent": { uid: "uidAlice", email: "alice@club.fr", email_verified: true, auth_time: Math.floor(Date.now() / 1000) },
+  "tok-orphan-recent": { uid: "uidOrphan", email: "orphan@club.fr", email_verified: true, auth_time: Math.floor(Date.now() / 1000) },
+  // E-mail non vérifié : adresse d'une fiche Coach Airtable sans compte Firebase
+  "tok-carole": { uid: "uidCarole", email: "carole@club.fr", email_verified: false },
+  // Jeton émis avant verifyEmailCode (email_verified figé à false), compte vérifié depuis
+  "tok-alice-perime": { uid: "uidAlice", email: "alice@club.fr", email_verified: false },
+  // Jeton périmé portant une autre adresse que celle, vérifiée, du compte
+  "tok-alice-perime-autre": { uid: "uidAlice", email: "alice.ancienne@club.fr", email_verified: false },
+  // Jeton dont le compte Auth n'existe plus
+  "tok-fantome": { uid: "uidFantome", email: "fantome@club.fr", email_verified: false },
+  // Nouveau coach qui vient de valider son code (jeton non rafraîchi)
+  "tok-nouveau": { uid: "uidNouveau", email: "nouveau@club.fr", email_verified: false },
 };
 const ID = (n) => "rec" + String(n).padStart(14, "0");
 const COACH_ALICE = ID(1), COACH_BOB = ID(2);
 const CLUB_ALICE = ID(10), CLUB_PIRATE = ID(11);
 const BOX_ALICE = ID(20), BOX_BOB = ID(21);
+const COACH_CAROLE = ID(5), BOX_CAROLE = ID(24), CLUB_LIBRE = ID(13);
 const DEMANDE = ID(30), RESULTAT = ID(40), MATCH = ID(50), ATTENTE_ALICE = ID(60);
 
 // Document coach piégé, servi pour tout chemin absent de firestoreDocs :
 // e-mail, fiche Airtable et club d'un autre coach.
 const DOC_PIEGE = { email: "victime@club.fr", airtableRecordId: COACH_BOB, clubId: CLUB_PIRATE };
-let tables, firestoreDocs, authUsers, echecUpdateAirtable;
+let tables, firestoreDocs, authUsers, echecUpdateAirtable, echecGetUser;
 function resetTables() {
   firestoreDocs = {};
   authUsers = {
     uidAlice: { email: "alice@club.fr", emailVerified: true },
     uidBob: { email: "bob@club.fr", emailVerified: true },
-    uidOrphan: { email: "orphan@club.fr", emailVerified: false },
+    uidOrphan: { email: "orphan@club.fr", emailVerified: true },
+    uidCarole: { email: "carole@club.fr", emailVerified: false },
+    uidNouveau: { email: "nouveau@club.fr", emailVerified: true },
   };
   echecUpdateAirtable = false;
+  echecGetUser = false;
+  delete process.env.CHANGEMENT_EMAIL_OUVERT;
   tables = {
     Coach: [
       { id: COACH_ALICE, fields: { Email: "Alice@Club.fr", "Firebase UID": "uidAlice", Club: [CLUB_ALICE] } },
       { id: COACH_BOB, fields: { Email: "bob@club.fr", "Firebase UID": "uidBob", Club: [ID(12)] } },
+      // Coach présent dans Airtable, sans compte Firebase
+      { id: COACH_CAROLE, fields: { Email: "carole@club.fr", Club: [ID(14)] } },
     ],
+    Club: [{ id: CLUB_LIBRE, fields: { "Nom du club": "Club libre" } }],
     Boxeurs: [
       { id: BOX_ALICE, fields: { Coach: [COACH_ALICE], "Prénom": "Jean Pierre", "Nom du boxeur": "Dupont" } },
       { id: BOX_BOB, fields: { Coach: [COACH_BOB], "Prénom": "Karim", "Nom du boxeur": "Benali" } },
+      { id: BOX_CAROLE, fields: { Coach: [COACH_CAROLE], "Prénom": "Lina", "Nom du boxeur": "Martin" } },
     ],
     "Matchs possibles": [
       {
@@ -123,6 +142,8 @@ const mocks = {
       verifyIdToken: async (t) => { if (!TOKENS[t]) throw new Error("bad token"); return TOKENS[t]; },
       deleteUser: async (uid) => calls.push({ op: "deleteUser", uid }),
       getUser: async (uid) => {
+        calls.push({ op: "getUser", uid });
+        if (echecGetUser) throw new Error("Auth indisponible");
         if (!authUsers[uid]) { const e = new Error("no user"); e.code = "auth/user-not-found"; throw e; }
         return { uid, ...authUsers[uid] };
       },
@@ -138,6 +159,7 @@ const mocks = {
       doc: (p) => {
         const data = () => (p in firestoreDocs ? firestoreDocs[p] : DOC_PIEGE);
         return {
+          path: p,
           get: async () => { const d = data(); return { exists: !!d, data: () => d, get: (k) => (d ? d[k] : undefined) }; },
           update: async (v) => { calls.push({ op: "fs.update", p, v }); },
           delete: async () => calls.push({ op: "fs.delete", p }),
@@ -158,6 +180,10 @@ const mocks = {
         };
         return q;
       },
+      runTransaction: async (f) => f({
+        get: async (ref) => ref.get(),
+        set: (ref, v) => calls.push({ op: "tx.set", p: ref.path, v }),
+      }),
     }), { FieldValue: {}, Timestamp: {} }),
     storage: () => ({ bucket: () => ({ name: "b", file: () => ({ save: async () => {}, makePublic: async () => {} }) }) }),
   },
@@ -420,12 +446,14 @@ async function test(name, f) {
   // --- changerEmailCoach ---
   const opsChangement = () => calls.filter((c) => ["updateUser", "fs.update", "update"].includes(c.op));
   await test("changerEmailCoach : connexion trop ancienne → 401, rien modifié", async () => {
+    process.env.CHANGEMENT_EMAIL_OUVERT = "1"; // fonction fermée en production
     const r = await call("changerEmailCoach", "tok-alice", { nouvelEmail: "alice2@club.fr" });
     assert.strictEqual(r.statusCode, 401);
     assert.strictEqual(r.body.code, "REAUTH_REQUISE");
     assert.deepStrictEqual(opsChangement(), []);
   });
   await test("changerEmailCoach : Auth, Firestore et Airtable mis à jour", async () => {
+    process.env.CHANGEMENT_EMAIL_OUVERT = "1"; // fonction fermée en production
     firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr", airtableRecordId: COACH_ALICE };
     const r = await call("changerEmailCoach", "tok-alice-recent", { nouvelEmail: " Alice2@Club.fr " });
     assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
@@ -435,14 +463,17 @@ async function test(name, f) {
     assert.ok(calls.some((c) => c.op === "update" && c.table === "Coach" && c.id === COACH_ALICE && c.fields.Email === "alice2@club.fr"));
   });
   await test("changerEmailCoach : adresse d'un autre compte → 409, rien modifié", async () => {
+    process.env.CHANGEMENT_EMAIL_OUVERT = "1"; // fonction fermée en production
     const r = await call("changerEmailCoach", "tok-alice-recent", { nouvelEmail: "bob@club.fr" });
     assert.strictEqual(r.statusCode, 409);
     assert.deepStrictEqual(opsChangement(), []);
   });
   await test("changerEmailCoach : adresse invalide → 400", async () => {
+    process.env.CHANGEMENT_EMAIL_OUVERT = "1"; // fonction fermée en production
     assert.strictEqual((await call("changerEmailCoach", "tok-alice-recent", { nouvelEmail: 'x"@y' })).statusCode, 400);
   });
   await test("changerEmailCoach : échec Airtable → ancienne adresse remise dans Auth et Firestore", async () => {
+    process.env.CHANGEMENT_EMAIL_OUVERT = "1"; // fonction fermée en production
     firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr", airtableRecordId: COACH_ALICE };
     echecUpdateAirtable = true;
     const r = await call("changerEmailCoach", "tok-alice-recent", { nouvelEmail: "alice2@club.fr" });
@@ -453,6 +484,7 @@ async function test(name, f) {
     assert.deepStrictEqual(ecrituresFs, ["alice2@club.fr", "alice@club.fr"]);
   });
   await test("changerEmailCoach : même adresse → resynchronise Firestore et Airtable sans toucher à Auth", async () => {
+    process.env.CHANGEMENT_EMAIL_OUVERT = "1"; // fonction fermée en production
     firestoreDocs["coaches/uidAlice"] = { email: "vieille@club.fr", airtableRecordId: COACH_ALICE };
     tables.Coach[0].fields.Email = "vieille@club.fr";
     const r = await call("changerEmailCoach", "tok-alice-recent", { nouvelEmail: "alice@club.fr" });
@@ -462,10 +494,146 @@ async function test(name, f) {
     assert.ok(calls.some((c) => c.op === "update" && c.id === COACH_ALICE && c.fields.Email === "alice@club.fr"));
   });
   await test("changerEmailCoach : coach sans fiche Airtable → Auth et Firestore seulement", async () => {
+    process.env.CHANGEMENT_EMAIL_OUVERT = "1"; // fonction fermée en production
     firestoreDocs["coaches/uidOrphan"] = { email: "orphan@club.fr" };
     const r = await call("changerEmailCoach", "tok-orphan-recent", { nouvelEmail: "orphan2@club.fr" });
     assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
     assert.ok(!calls.some((c) => c.op === "update"));
+  });
+
+  // ===== Lot 0 : e-mail vérifié =====
+  const refusNonVerifie = (r) => {
+    assert.strictEqual(r.statusCode, 403, JSON.stringify(r.body));
+    assert.strictEqual(r.body.code, "EMAIL_NON_VERIFIE");
+  };
+  const ecritures = () => calls.filter((c) => ["create", "update", "destroy", "axios.post", "axios.patch", "axios.delete", "fs.update", "fs.delete", "tx.set", "updateUser", "deleteUser"].includes(c.op));
+
+  // --- authentifierCoach ---
+  await test("e-mail non vérifié, adresse d'une fiche Coach sans compte Firebase → 403 sur toutes les fonctions", async () => {
+    const appels = [
+      ["getBoxeurs", {}],
+      ["addBoxeurEnAttente", { nom: "X" }],
+      ["updateBoxeur", { boxeurId: BOX_CAROLE, nom: "X" }],
+      ["addDemandeMatch", { boxeurId: BOX_CAROLE, adversaireId: BOX_BOB }],
+      ["updateDemandeMatch", { demandeId: DEMANDE, statut: "Accepté" }],
+      ["submitResultatCombat", { resultatId: RESULTAT, role: "A", gagnant: "monBoxeur" }],
+    ];
+    for (const [fn, body] of appels) {
+      const r = await call(fn, "tok-carole", body);
+      assert.strictEqual(r.statusCode, 403, `${fn}: ${JSON.stringify(r.body)}`);
+      assert.strictEqual(r.body.code, "EMAIL_NON_VERIFIE", fn);
+      assert.deepStrictEqual(ecritures(), [], fn);
+    }
+  });
+  await test("jeton émis avant la vérification, compte vérifié depuis → accepté (relecture Auth)", async () => {
+    const r = await call("getBoxeurs", "tok-alice-perime");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.ok(calls.some((c) => c.op === "getUser" && c.uid === "uidAlice"));
+  });
+  await test("jeton déjà marqué vérifié → aucune relecture Auth", async () => {
+    const r = await call("getBoxeurs", "tok-alice");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.ok(!calls.some((c) => c.op === "getUser"));
+  });
+  await test("jeton périmé dont l'adresse n'est pas celle, vérifiée, du compte → 403", async () => {
+    refusNonVerifie(await call("getBoxeurs", "tok-alice-perime-autre"));
+  });
+  await test("jeton non vérifié, compte Auth introuvable → 403", async () => {
+    refusNonVerifie(await call("getBoxeurs", "tok-fantome"));
+  });
+  await test("relecture Auth impossible → 500, rien écrit", async () => {
+    echecGetUser = true;
+    const r = await call("addBoxeurEnAttente", "tok-alice-perime", { nom: "X" });
+    assert.strictEqual(r.statusCode, 500);
+    assert.deepStrictEqual(ecritures(), []);
+  });
+
+  // --- Fonctions qui vérifient elles-mêmes le jeton ---
+  await test("fonctions à vérification propre : e-mail non vérifié → 403, rien écrit", async () => {
+    firestoreDocs["coaches/uidCarole"] = { email: "carole@club.fr", airtableRecordId: COACH_CAROLE, clubId: ID(14) };
+    const fonctions = [
+      "getCoachProfile", "resoumettreBoxeur", "addEvenement", "getEvenements", "getMatchsPossibles",
+      "getDemandesMatch", "getNotifications", "markNotificationsSeen", "getCombatsATraiter",
+      "getDashboardStats", "getHistoriqueCombats", "checkConflitBoxeur",
+    ];
+    for (const fn of fonctions) {
+      const r = await call(fn, "tok-carole", { boxeurId: ATTENTE_ALICE, titre: "Gala", "Nom événement": "Gala" });
+      assert.strictEqual(r.statusCode, 403, `${fn}: ${JSON.stringify(r.body)}`);
+      assert.strictEqual(r.body.code, "EMAIL_NON_VERIFIE", fn);
+      assert.deepStrictEqual(ecritures(), [], fn);
+    }
+  });
+
+  // --- registerCoach ---
+  const inscription = { firstName: "N", telephone: "0600000001", numeroLicence: "123", clubId: CLUB_LIBRE };
+  const libererClub = (uid) => {
+    firestoreDocs[`coaches/${uid}`] = null;
+    firestoreDocs[`clubClaims/${CLUB_LIBRE}`] = null;
+  };
+  await test("registerCoach : e-mail non vérifié → 403, ni verrou ni profil créé", async () => {
+    libererClub("uidCarole");
+    refusNonVerifie(await call("registerCoach", "tok-carole", inscription));
+    assert.deepStrictEqual(ecritures(), []);
+  });
+  await test("registerCoach : code validé mais jeton non rafraîchi (app 1.0.5) → 200", async () => {
+    libererClub("uidNouveau");
+    const r = await call("registerCoach", "tok-nouveau", inscription);
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.ok(calls.some((c) => c.op === "tx.set" && c.p === "coaches/uidNouveau"));
+    assert.ok(calls.some((c) => c.op === "tx.set" && c.p === `clubClaims/${CLUB_LIBRE}`));
+  });
+  await test("registerCoach : code jamais validé (compte Auth non vérifié) → 403", async () => {
+    libererClub("uidNouveau");
+    authUsers.uidNouveau.emailVerified = false;
+    refusNonVerifie(await call("registerCoach", "tok-nouveau", inscription));
+    assert.deepStrictEqual(ecritures(), []);
+  });
+
+  // --- addEvenement ---
+  const evenement = { "Nom événement": "Gala", "Date et heure": "2027-01-10T19:00:00Z" };
+  const evenementCree = () => calls.find((c) => c.op === "create" && c.table === "Événements");
+  await test("addEvenement : compte vérifié sans profil coach → 403, rien publié", async () => {
+    firestoreDocs["coaches/uidOrphan"] = null;
+    const r = await call("addEvenement", "tok-orphan", evenement);
+    assert.strictEqual(r.statusCode, 403, JSON.stringify(r.body));
+    assert.strictEqual(r.body.code, "COACH_NON_INSCRIT");
+    assert.strictEqual(evenementCree(), undefined);
+  });
+  await test("addEvenement : coach inscrit et vérifié → 200, club tiré de son profil", async () => {
+    firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr", clubId: CLUB_ALICE };
+    const r = await call("addEvenement", "tok-alice", { ...evenement, clubId: CLUB_PIRATE });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.deepStrictEqual(evenementCree().fields["Club organisateur"], [CLUB_ALICE]);
+  });
+  await test("addEvenement : profil coach mais e-mail non vérifié → 403, rien publié", async () => {
+    firestoreDocs["coaches/uidCarole"] = { email: "carole@club.fr", clubId: ID(14) };
+    refusNonVerifie(await call("addEvenement", "tok-carole", evenement));
+    assert.strictEqual(evenementCree(), undefined);
+  });
+
+  // --- deleteCoachAccount ---
+  await test("deleteCoachAccount : e-mail non vérifié → compte Auth et Firestore supprimés, rien dans Airtable", async () => {
+    firestoreDocs["coaches/uidCarole"] = { email: "carole@club.fr" };
+    const r = await call("deleteCoachAccount", "tok-carole");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.ok(calls.some((c) => c.op === "deleteUser" && c.uid === "uidCarole"));
+    assert.ok(calls.some((c) => c.op === "fs.delete" && c.p === "coaches/uidCarole"));
+    assert.ok(!calls.some((c) => c.op === "destroy"), "aucune fiche Airtable ne doit être supprimée");
+  });
+
+  // --- changerEmailCoach fermé ---
+  await test("changerEmailCoach : fermé par défaut → 403 avec le message de contact, rien modifié", async () => {
+    firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr", airtableRecordId: COACH_ALICE };
+    const r = await call("changerEmailCoach", "tok-alice-recent", { nouvelEmail: "alice2@club.fr" });
+    assert.strictEqual(r.statusCode, 403, JSON.stringify(r.body));
+    assert.strictEqual(r.body.code, "CHANGEMENT_EMAIL_INDISPONIBLE");
+    assert.strictEqual(r.body.error, "Le changement d'adresse sera bientôt disponible. En attendant, contactez-nous : hitting.contact@gmail.com");
+    assert.deepStrictEqual(ecritures(), []);
+  });
+  await test("changerEmailCoach : e-mail non vérifié → 403 EMAIL_NON_VERIFIE", async () => {
+    process.env.CHANGEMENT_EMAIL_OUVERT = "1";
+    refusNonVerifie(await call("changerEmailCoach", "tok-carole", { nouvelEmail: "x@club.fr" }));
+    assert.deepStrictEqual(ecritures(), []);
   });
 
   console.log(results.join("\n"));
