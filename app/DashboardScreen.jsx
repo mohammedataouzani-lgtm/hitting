@@ -219,10 +219,6 @@ function EvenementDetailBottomSheet({ visible, onClose, eventInfo, onVoirEveneme
 
   if (!visible || !eventInfo) return null;
 
-  const { type, data } = eventInfo;
-  const evStyle = EVENT_STYLE[type] || EVENT_STYLE.evenement;
-  const isCombat = type !== 'evenement';
-
   return (
     <Modal transparent visible={visible} animationType="none" onRequestClose={close}>
       <TouchableWithoutFeedback onPress={close}>
@@ -231,7 +227,26 @@ function EvenementDetailBottomSheet({ visible, onClose, eventInfo, onVoirEveneme
 
       <Animated.View style={[eds.sheet, { transform: [{ translateY }] }]} {...panResponder.panHandlers}>
         <View style={eds.handleRow}><View style={eds.handle} /></View>
+        <EvenementDetailContenu
+          eventInfo={eventInfo}
+          fermer={close}
+          onVoirEvenements={onVoirEvenements}
+          onVoirDemandes={onVoirDemandes}
+        />
+      </Animated.View>
+    </Modal>
+  );
+}
 
+// Contenu de la fiche d'un événement, affiché dans EvenementDetailBottomSheet
+// (jour à un seul événement) et dans DayEventsListModal (après un choix dans la liste).
+function EvenementDetailContenu({ eventInfo, fermer, onVoirEvenements, onVoirDemandes }) {
+  const { type, data } = eventInfo;
+  const evStyle = EVENT_STYLE[type] || EVENT_STYLE.evenement;
+  const isCombat = type !== 'evenement';
+
+  return (
+    <>
         <View style={eds.badgeRow}>
           <View style={[eds.typeBadge, { backgroundColor: evStyle.bg }]}>
             <Text style={[eds.typeBadgeTxt, { color: evStyle.text }]}>{TYPE_LABEL[type] || 'Événement'}</Text>
@@ -283,7 +298,7 @@ function EvenementDetailBottomSheet({ visible, onClose, eventInfo, onVoirEveneme
           style={eds.voirBtn}
           activeOpacity={0.85}
           onPress={() => {
-            close();
+            fermer();
             if (isCombat) {
               onVoirDemandes && onVoirDemandes();
             } else {
@@ -296,8 +311,7 @@ function EvenementDetailBottomSheet({ visible, onClose, eventInfo, onVoirEveneme
           </Text>
         </TouchableOpacity>
         <View style={{ height: 20 }} />
-      </Animated.View>
-    </Modal>
+    </>
   );
 }
 
@@ -318,13 +332,27 @@ const eds = StyleSheet.create({
   infoTxt: { fontSize: 14, color: '#555', fontWeight: '500' },
   voirBtn: { marginTop: 12, backgroundColor: '#2B5BB8', borderRadius: 14, height: 50, alignItems: 'center', justifyContent: 'center' },
   voirBtnTxt: { color: '#fff', fontSize: 15, fontWeight: '700' },
+  // Zone tactile de 44 pt minimum
+  retourBtn: { alignSelf: 'flex-start', minHeight: 44, minWidth: 44, justifyContent: 'center', paddingRight: 12, marginBottom: 4 },
+  retourBtnTxt: { fontSize: 16, fontWeight: '700', color: '#2B5BB8' },
 });
 
 // ─────────────────────────────────────────────
 // LISTE DES ÉVÉNEMENTS D'UN JOUR (quand plusieurs)
+// Une seule Modal : la liste, puis la fiche de l'événement choisi dans la même
+// feuille, avec « ‹ Retour ». Enchaîner deux Modal (fermeture puis ouverture
+// après un setTimeout) bloquait l'écran sur iOS.
 // ─────────────────────────────────────────────
-function DayEventsListModal({ visible, onClose, events, onSelectEvent }) {
+function DayEventsListModal({ visible, onClose, events, onVoirEvenements, onVoirDemandes }) {
   const translateY = useRef(new Animated.Value(SCREEN_HEIGHT)).current;
+  const [evenementChoisi, setEvenementChoisi] = useState(null);
+
+  // Chaque ouverture repart de la liste
+  useEffect(() => {
+    if (visible) setEvenementChoisi(null);
+  }, [visible, events]);
+
+  const retourListe = useCallback(() => setEvenementChoisi(null), []);
 
   const open = useCallback(() => {
     Animated.spring(translateY, { toValue: 0, useNativeDriver: true, bounciness: 4 }).start();
@@ -350,13 +378,35 @@ function DayEventsListModal({ visible, onClose, events, onSelectEvent }) {
   if (!visible) return null;
 
   return (
-    <Modal transparent visible={visible} animationType="none" onRequestClose={close}>
+    // Bouton retour d'Android : revient à la liste depuis une fiche, sinon ferme
+    <Modal transparent visible={visible} animationType="none" onRequestClose={evenementChoisi ? retourListe : close}>
       <TouchableWithoutFeedback onPress={close}>
         <View style={dl.overlay} />
       </TouchableWithoutFeedback>
 
       <Animated.View style={[dl.sheet, { transform: [{ translateY }] }]} {...panResponder.panHandlers}>
         <View style={dl.handleRow}><View style={dl.handle} /></View>
+
+        {evenementChoisi ? (
+          <>
+            <TouchableOpacity
+              style={eds.retourBtn}
+              activeOpacity={0.6}
+              onPress={retourListe}
+              accessibilityRole="button"
+              accessibilityLabel="Retour à la liste des événements du jour"
+            >
+              <Text style={eds.retourBtnTxt}>‹ Retour</Text>
+            </TouchableOpacity>
+            <EvenementDetailContenu
+              eventInfo={evenementChoisi}
+              fermer={close}
+              onVoirEvenements={onVoirEvenements}
+              onVoirDemandes={onVoirDemandes}
+            />
+          </>
+        ) : (
+          <>
         <Text style={dl.title}>Ce jour-là</Text>
 
         {events.map((ev, idx) => {
@@ -368,10 +418,7 @@ function DayEventsListModal({ visible, onClose, events, onSelectEvent }) {
               key={idx}
               style={dl.item}
               activeOpacity={0.8}
-              onPress={() => {
-                close();
-                setTimeout(() => onSelectEvent(ev), 260);
-              }}
+              onPress={() => setEvenementChoisi(ev)}
             >
               <View style={[dl.itemDot, { backgroundColor: evStyle.bg }]} />
               <View style={{ flex: 1 }}>
@@ -384,6 +431,8 @@ function DayEventsListModal({ visible, onClose, events, onSelectEvent }) {
           );
         })}
         <View style={{ height: 20 }} />
+          </>
+        )}
       </Animated.View>
     </Modal>
   );
@@ -842,10 +891,8 @@ export default function DashboardScreen({ navigation }) {
         visible={dayEventsListVisible}
         onClose={() => setDayEventsListVisible(false)}
         events={selectedDayEvents}
-        onSelectEvent={(ev) => {
-          setSelectedEventDetail(ev);
-          setEventDetailVisible(true);
-        }}
+        onVoirEvenements={() => navigation.navigate('Evenements')}
+        onVoirDemandes={() => navigation.navigate('DemandesMatch')}
       />
     </View>
   );
