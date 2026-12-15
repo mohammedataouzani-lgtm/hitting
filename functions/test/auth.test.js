@@ -280,7 +280,7 @@ const mocks = {
       Timestamp: { fromMillis: (ms) => ({ toMillis: () => ms }) },
     }),
     storage: () => ({ bucket: () => ({ name: "b", file: (nom) => ({
-      save: async () => { calls.push({ op: "storage.save", nom }); },
+      save: async (contenu, opts = {}) => { calls.push({ op: "storage.save", nom, contentType: (opts.metadata || {}).contentType, taille: contenu.length }); },
       makePublic: async () => { calls.push({ op: "storage.makePublic", nom }); },
       getSignedUrl: async (opts) => {
         calls.push({ op: "storage.sign", nom, opts });
@@ -875,7 +875,9 @@ async function test(name, f) {
   });
 
   // ===== A3 : photos privées (n° 4) =====
-  const PHOTO = Buffer.from("image").toString("base64");
+  // Début d'un vrai fichier JPEG : le serveur reconnaît le format à ses premiers octets (A8)
+  const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), Buffer.from("JFIF image")]);
+  const PHOTO = JPEG.toString("base64");
   const signatures = () => calls.filter((c) => c.op === "storage.sign");
   const verifierLiensSignes = (attendus) => {
     assert.ok(!calls.some((c) => c.op === "storage.makePublic"), "makePublic ne doit plus être appelé");
@@ -1391,6 +1393,110 @@ async function test(name, f) {
     for (const morceau of ['FIND("uidAlice", {UID coach demandeur} & "")', 'FIND("uidAlice", {UID coach destinataire} & "")', 'FIND("alice@club.fr", LOWER({Email coach 2} & ""))']) {
       assert.ok(s.opts.filterByFormula.includes(morceau), s.opts.filterByFormula);
     }
+  });
+
+  // --- A8 (n° 16) : affiche enregistrée par le serveur, images contrôlées ---
+  const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("png")]).toString("base64");
+  const HEIC = Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x18]), Buffer.from("ftypheic"), Buffer.alloc(8)]).toString("base64");
+  const TROP_LOURDE = Buffer.concat([JPEG, Buffer.alloc(8 * 1024 * 1024)]).toString("base64");
+  const EVT = { titre: "Gala de Noël", dateHeure: "2099-12-20T19:00:00.000Z", adresse: "Gymnase" };
+  const evtCree = () => { const c = calls.find((x) => x.op === "create" && x.table === "Événements"); return c ? c.fields : null; };
+  const ecrituresStorage = () => calls.filter((c) => c.op.startsWith("storage."));
+  const preparerCoach = () => { firestoreDocs["coaches/uidAlice"] = { clubId: CLUB_ALICE }; };
+
+  await test("A8 : affiche JPEG → privée dans affiches/, Airtable reçoit un lien signé de 7 jours", async () => {
+    preparerCoach();
+    const r = await call("addEvenement", "tok-alice", { ...EVT, afficheBase64: PHOTO });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    const save = calls.find((c) => c.op === "storage.save");
+    assert.ok(/^affiches\/uidAlice_\d+\.jpg$/.test(save.nom), save.nom);
+    assert.strictEqual(save.contentType, "image/jpeg");
+    assert.strictEqual(save.taille, JPEG.length);
+    verifierLiensSignes(["affiches"]);
+    const photo = evtCree()["Photo du gala"];
+    assert.ok(/^https:\/\/storage\.googleapis\.com\/b\/affiches\/.+X-Goog-Signature=/.test(photo[0].url), JSON.stringify(photo));
+    assert.strictEqual(photo[0].filename, "affiche.jpg");
+  });
+  await test("A8 : affiche PNG → type et extension PNG", async () => {
+    preparerCoach();
+    const r = await call("addEvenement", "tok-alice", { ...EVT, afficheBase64: PNG });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    const save = calls.find((c) => c.op === "storage.save");
+    assert.ok(save.nom.endsWith(".png") && save.contentType === "image/png", JSON.stringify(save));
+    assert.strictEqual(evtCree()["Photo du gala"][0].filename, "affiche.png");
+  });
+  await test("A8 : affiche de plus de 8 Mo → 400 IMAGE_TROP_LOURDE, rien enregistré ni publié", async () => {
+    preparerCoach();
+    const r = await call("addEvenement", "tok-alice", { ...EVT, afficheBase64: TROP_LOURDE });
+    assert.strictEqual(r.statusCode, 400);
+    assert.strictEqual(r.body.code, "IMAGE_TROP_LOURDE");
+    assert.deepStrictEqual([ecrituresStorage().length, evtCree()], [0, null]);
+  });
+  await test("A8 : HEIC, texte quelconque ou base64 invalide → 400 IMAGE_FORMAT, rien enregistré ni publié", async () => {
+    preparerCoach();
+    for (const mauvais of [HEIC, Buffer.from("<script>").toString("base64"), "@@pas du base64@@", 42]) {
+      const r = await call("addEvenement", "tok-alice", { ...EVT, afficheBase64: mauvais });
+      assert.strictEqual(r.statusCode, 400, String(mauvais).slice(0, 20));
+      assert.strictEqual(r.body.code, "IMAGE_FORMAT");
+      assert.deepStrictEqual([ecrituresStorage().length, evtCree()], [0, null]);
+    }
+  });
+  await test("A8 : ancienne app (adresse dans photoUrl) → événement publié sans affiche, adresse jamais transmise ni journalisée", async () => {
+    preparerCoach();
+    for (const [url, schema] of [["file:///var/mobile/Containers/Data/affiche.jpg", "file"], ["https://exemple.fr/x.jpg", "https"]]) {
+      const r = await call("addEvenement", "tok-alice", { ...EVT, photoUrl: url });
+      assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+      assert.ok(!("Photo du gala" in evtCree()), JSON.stringify(evtCree()));
+      const avert = journal("warn");
+      assert.ok(avert.includes("AFFICHE_URL_IGNOREE") && avert.includes(`"schema":"${schema}"`), avert);
+      assert.ok(!avert.includes("exemple.fr") && !avert.includes("/var/mobile"), avert);
+    }
+  });
+  await test("A8 : échec Storage ou signature → 500 AFFICHE_NON_ENREGISTREE, rien publié, erreur journalisée", async () => {
+    preparerCoach();
+    echecSignature = true;
+    const r = await call("addEvenement", "tok-alice", { ...EVT, afficheBase64: PHOTO });
+    assert.strictEqual(r.statusCode, 500);
+    assert.strictEqual(r.body.code, "AFFICHE_NON_ENREGISTREE");
+    assert.strictEqual(evtCree(), null);
+    assert.strictEqual(echecsPhoto()[0].a[1].fonction, "addEvenement");
+  });
+  await test("A8 : coach non inscrit → 403 avant tout enregistrement de l'affiche", async () => {
+    firestoreDocs["coaches/uidAlice"] = null;
+    const r = await call("addEvenement", "tok-alice", { ...EVT, afficheBase64: PHOTO });
+    assert.strictEqual(r.statusCode, 403);
+    assert.strictEqual(ecrituresStorage().length, 0);
+  });
+  await test("A8 : photos des boxeurs (3 fonctions A3) → mauvais format ou trop lourde : 400 avec le champ en cause, rien écrit", async () => {
+    preparerResoumission();
+    const cas = [
+      ["addBoxeurEnAttente", { nom: "X", photoLicenceBase64: PHOTO, photoBoxeurBase64: HEIC }, "photoBoxeur", "IMAGE_FORMAT"],
+      ["addBoxeurEnAttente", { nom: "X", photoLicenceBase64: TROP_LOURDE }, "photoLicence", "IMAGE_TROP_LOURDE"],
+      ["updateBoxeur", { boxeurId: BOX_ALICE, nom: "Y", photoBoxeurBase64: HEIC }, "photoBoxeur", "IMAGE_FORMAT"],
+      ["resoumettreBoxeur", { boxeurId: ATTENTE_ALICE, nom: "X", photoLicenceBase64: HEIC }, "photoLicence", "IMAGE_FORMAT"],
+      ["resoumettreBoxeur", { boxeurId: ATTENTE_ALICE, nom: "X", photoBoxeurBase64: TROP_LOURDE }, "photoBoxeur", "IMAGE_TROP_LOURDE"],
+    ];
+    for (const [fn, body, champ, code] of cas) {
+      const r = await call(fn, "tok-alice", body);
+      assert.strictEqual(r.statusCode, 400, `${fn} ${JSON.stringify(r.body)}`);
+      assert.deepStrictEqual([r.body.code, r.body.champ], [code, champ], fn);
+      assert.ok(!calls.some((c) => c.op.startsWith("storage.") || ["create", "update", "axios.patch"].includes(c.op)), fn);
+    }
+  });
+  await test("A8 : photo d'un boxeur en PNG → enregistrée en PNG", async () => {
+    const r = await call("updateBoxeur", "tok-alice", { boxeurId: BOX_ALICE, photoBoxeurBase64: PNG });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    const save = calls.find((c) => c.op === "storage.save");
+    assert.ok(save.nom.endsWith(".png") && save.contentType === "image/png", JSON.stringify(save));
+  });
+  await test("A8 : formats reconnus aux premiers octets (GIF, WebP, préfixe data: toléré)", async () => {
+    const { lireImageBase64 } = require(path.join(__dirname, "..", "imagesRecues.js"));
+    const gif = Buffer.from("GIF89a....").toString("base64");
+    const webp = Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WEBPVP8 ")]).toString("base64");
+    assert.strictEqual(lireImageBase64(gif).image.type, "image/gif");
+    assert.strictEqual(lireImageBase64(webp).image.ext, "webp");
+    assert.strictEqual(lireImageBase64(`data:image/jpeg;base64,${PHOTO}`).image.type, "image/jpeg");
+    assert.strictEqual(lireImageBase64(Buffer.from("RIFF0000AVI ").toString("base64")).code, "IMAGE_FORMAT");
   });
 
   console.log("\nMesure A5 (n° 20) — données d'Alice + " + AUTRES + " lignes d'autres coachs par table :");

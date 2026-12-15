@@ -11,6 +11,7 @@ const admin = require("firebase-admin");
 const cacheFicheCoach = require("./cacheFicheCoach");
 const telephoneCoach = require("./telephoneCoach");
 const coachsDemandes = require("./coachsDemandes");
+const imagesRecues = require("./imagesRecues");
 const axios = require("axios");
 const crypto = require("crypto");
 const Airtable = require("airtable");
@@ -133,13 +134,15 @@ async function lireParIds(base, table, ids, fields) {
 // V4 : 7 jours au plus. On garde une marge d'une heure sous ce maximum.
 const VALIDITE_LIEN_PHOTO_MS = 7 * 24 * 60 * 60 * 1000 - 60 * 60 * 1000;
 
-// Enregistre une photo (base64) dans `dossier` et renvoie le lien signé.
+// Enregistre une photo dans `dossier` et renvoie le lien signé.
+// `image` vient de imagesRecues.lireImageBase64 (format et taille déjà
+// contrôlés, A8) : { buffer, type, ext }.
 // En cas d'échec : erreur explicite dans les journaux (nom de la fonction,
 // dossier, code d'erreur ; sans uid ni nom de fichier), puis l'erreur remonte.
-async function enregistrerPhotoPrivee(base64, dossier, uid, fonction) {
+async function enregistrerPhotoPrivee(image, dossier, uid, fonction) {
   try {
-    const file = admin.storage().bucket().file(`${dossier}/${uid}_${Date.now()}.jpg`);
-    await file.save(Buffer.from(base64, "base64"), { metadata: { contentType: "image/jpeg" } });
+    const file = admin.storage().bucket().file(`${dossier}/${uid}_${Date.now()}.${image.ext}`);
+    await file.save(image.buffer, { metadata: { contentType: image.type } });
     const [url] = await file.getSignedUrl({
       version: "v4",
       action: "read",
@@ -635,11 +638,14 @@ exports.addBoxeurEnAttente = onRequest({
     const clubsCoach = Array.isArray(auth.coach.fields["Club"]) ? auth.coach.fields["Club"] : [];
     const clubId = clubsCoach[0] || null;
     const { nom, prenom, dateNaissance, sexe, categoriePoids, poids, niveau, numeroLicence, photoLicenceBase64, photoBoxeurBase64, victoires, defaites, nuls, ko } = req.body || {};
+    // Format et taille contrôlés avant toute écriture (A8) : 400, rien créé.
+    const photos = imagesRecues.lireImages({ photoLicence: photoLicenceBase64, photoBoxeur: photoBoxeurBase64 });
+    if (!photos.ok) return imagesRecues.refuserImage(res, photos);
     let photoUrl = null;
     // Un échec d'envoi reste sans effet sur la création (journalisé) : à revoir à l'étape B4 (n° 15).
-    if (photoLicenceBase64) { try { photoUrl = await enregistrerPhotoPrivee(photoLicenceBase64, "licences", firebaseUID, "addBoxeurEnAttente"); } catch (photoError) { /* journalisé */ } }
+    if (photos.images.photoLicence) { try { photoUrl = await enregistrerPhotoPrivee(photos.images.photoLicence, "licences", firebaseUID, "addBoxeurEnAttente"); } catch (photoError) { /* journalisé */ } }
     let photoBoxeurUrl = null;
-    if (photoBoxeurBase64) { try { photoBoxeurUrl = await enregistrerPhotoPrivee(photoBoxeurBase64, "boxeurs", firebaseUID, "addBoxeurEnAttente"); } catch (photoError) { /* journalisé */ } }
+    if (photos.images.photoBoxeur) { try { photoBoxeurUrl = await enregistrerPhotoPrivee(photos.images.photoBoxeur, "boxeurs", firebaseUID, "addBoxeurEnAttente"); } catch (photoError) { /* journalisé */ } }
    const record = await base("Boxeurs en attente").create({
   "Nom": nom || "",
   "Prénom": prenom || "",
@@ -1037,8 +1043,11 @@ exports.updateBoxeur = onRequest({
     const coachsDuBoxeur = Array.isArray((boxeurRecord.fields || {})["Coach"]) ? boxeurRecord.fields["Coach"] : [];
     if (!coachsDuBoxeur.includes(auth.coach.id)) return res.status(403).json({ error: "Ce boxeur n'appartient pas à ce coach" });
 
+    // Format et taille contrôlés avant toute écriture (A8) : 400, rien modifié.
+    const photos = imagesRecues.lireImages({ photoBoxeur: photoBoxeurBase64 });
+    if (!photos.ok) return imagesRecues.refuserImage(res, photos);
     let photoBoxeurUrl = null;
-    if (photoBoxeurBase64) { try { photoBoxeurUrl = await enregistrerPhotoPrivee(photoBoxeurBase64, "boxeurs", firebaseUID, "updateBoxeur"); } catch (photoError) { /* journalisé ; échec sans effet, à revoir à l'étape B4 */ } }
+    if (photos.images.photoBoxeur) { try { photoBoxeurUrl = await enregistrerPhotoPrivee(photos.images.photoBoxeur, "boxeurs", firebaseUID, "updateBoxeur"); } catch (photoError) { /* journalisé ; échec sans effet, à revoir à l'étape B4 */ } }
     const fields = {};
     if (nom !== undefined) fields["Nom du boxeur"] = nom;
     if (prenom !== undefined) fields["Prénom"] = prenom;
@@ -1099,7 +1108,10 @@ exports.resoumettreBoxeur = onRequest({
     // Photos : remplacées seulement si le coach en a choisi une nouvelle,
     // sinon on n'envoie pas le champ et Airtable garde la photo existante.
     // Une erreur d'envoi remonte (réponse 500), comme avant.
-    const uploadPhoto = (base64, dossier) => enregistrerPhotoPrivee(base64, dossier, firebaseUID, "resoumettreBoxeur");
+    // Format et taille contrôlés avant toute écriture (A8) : 400, rien modifié.
+    const photos = imagesRecues.lireImages({ photoLicence: photoLicenceBase64, photoBoxeur: photoBoxeurBase64 });
+    if (!photos.ok) return imagesRecues.refuserImage(res, photos);
+    const uploadPhoto = (image, dossier) => enregistrerPhotoPrivee(image, dossier, firebaseUID, "resoumettreBoxeur");
 
     const fields = {
       "Nom": nom || "",
@@ -1117,8 +1129,8 @@ exports.resoumettreBoxeur = onRequest({
       "Statut de validation": "En attente",
       "Motif du refus": "",
     };
-    if (photoLicenceBase64) fields["Photo de la licence"] = [{ url: await uploadPhoto(photoLicenceBase64, "licences") }];
-    if (photoBoxeurBase64) fields["Photo du boxeur"] = [{ url: await uploadPhoto(photoBoxeurBase64, "boxeurs") }];
+    if (photos.images.photoLicence) fields["Photo de la licence"] = [{ url: await uploadPhoto(photos.images.photoLicence, "licences") }];
+    if (photos.images.photoBoxeur) fields["Photo du boxeur"] = [{ url: await uploadPhoto(photos.images.photoBoxeur, "boxeurs") }];
 
     await base("Boxeurs en attente").update(boxeurId, fields);
     return res.status(200).json({ success: true, id: boxeurId });
@@ -1157,6 +1169,11 @@ exports.addEvenement = onRequest({
     const adresse = data["Adresse"] || data.adresse || data.salle;
     const prix = data["Prix d'entrée"] || data.prix;
    const contact = data["Contact"] || data.contact;
+    // Affiche (A8, n° 16) : reçue en base64 et enregistrée par le serveur.
+    // L'ancien envoi d'une adresse (apps 1.0.5 / 1.0.6 : adresse locale du
+    // téléphone, que personne ne peut télécharger) est encore accepté, mais
+    // l'adresse n'est plus transmise à Airtable : l'événement est créé sans affiche.
+    const afficheBase64 = data.afficheBase64;
     const photoUrl = data["Photo du gala"] || data.photoUrl;
 
     if (!titre) return res.status(400).json({ error: "Le titre est obligatoire" });
@@ -1166,6 +1183,26 @@ exports.addEvenement = onRequest({
     const coachDoc = await admin.firestore().doc(`coaches/${firebaseUID}`).get();
     if (!coachDoc.exists) return res.status(403).json({ success: false, code: "COACH_NON_INSCRIT", error: "Seul un coach inscrit peut publier un événement." });
     const clubId = coachDoc.data()?.clubId || null;
+
+    // Format et taille contrôlés avant toute écriture : 400, rien publié.
+    const lecture = imagesRecues.lireImages({ affiche: afficheBase64 });
+    if (!lecture.ok) return imagesRecues.refuserImage(res, lecture);
+
+    let afficheUrl = null;
+    if (lecture.images.affiche) {
+      // Échec Storage ou signature : rien n'est publié (une affiche ne peut
+      // pas être ajoutée après coup). L'app garde le formulaire pour réessayer.
+      try {
+        afficheUrl = await enregistrerPhotoPrivee(lecture.images.affiche, "affiches", firebaseUID, "addEvenement");
+      } catch (photoError) {
+        return res.status(500).json({ success: false, code: "AFFICHE_NON_ENREGISTREE", error: "L'affiche n'a pas pu être enregistrée. Réessayez." });
+      }
+    } else if (photoUrl) {
+      // L'adresse n'est pas journalisée : seulement son schéma (file, https…)
+      const debut = String(photoUrl).split(":")[0].toLowerCase();
+      const schema = ["file", "content", "ph", "assets-library", "http", "https", "data"].includes(debut) ? debut : "autre";
+      logger.warn("⚠️ addEvenement : adresse d'affiche ignorée (ancienne version de l'app)", { event: "AFFICHE_URL_IGNOREE", schema });
+    }
 
     const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 }).base(process.env.AIRTABLE_BASE_ID_SECURE);
 
@@ -1185,7 +1222,7 @@ exports.addEvenement = onRequest({
 
     if (clubId) fields["Club organisateur"] = [clubId];
     if (prix && !isNaN(parseFloat(prix))) fields["Prix d'entrée"] = parseFloat(prix);
-    if (photoUrl) fields["Photo du gala"] = [{ url: photoUrl }];
+    if (afficheUrl) fields["Photo du gala"] = [{ url: afficheUrl, filename: `affiche.${lecture.images.affiche.ext}` }];
 
     const record = await base("Événements").create(fields);
     return res.status(200).json({ success: true, id: record.id });

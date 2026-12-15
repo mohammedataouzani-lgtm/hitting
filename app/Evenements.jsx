@@ -127,6 +127,7 @@ function AddEventSheet({ visible, onClose, onAdd }) {
   const [salle, setSalle] = useState('');
   const [prix, setPrix] = useState('');
   const [contact, setContact] = useState('');
+  // Affiche choisie : { uri (aperçu), base64 (envoyé au serveur) } ou null
   const [affiche, setAffiche] = useState(null);
   const [loading, setLoading] = useState(false);
   const [dateObject, setDateObject] = useState(new Date());
@@ -170,11 +171,31 @@ function AddEventSheet({ visible, onClose, onAdd }) {
     return () => { showSub.remove(); hideSub.remove(); };
   }, [keyboardOffset]);
 
+  // L'affiche est envoyée en base64 et enregistrée par le serveur (n° 16),
+  // entière : pas de recadrage (allowsEditing), qui la couperait.
+  // - iPhone : sans recadrage, c'est le sélecteur Photos (PHPicker) ; le mode
+  //   « Compatible » lui fait convertir une photo HEIC en JPEG, puis la qualité
+  //   < 1 la réencode en JPEG (un PNG reste un PNG).
+  // - Android : avec une qualité < 1, le base64 est toujours un JPEG.
+  // Ne pas remettre quality à 1 : l'image d'origine (HEIC) serait envoyée telle quelle.
   const pickImage = async () => {
     const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ['images'], allowsEditing: true, aspect: [4, 3], quality: 0.7,
+      mediaTypes: ['images'], quality: 0.7, base64: true,
+      preferredAssetRepresentationMode: ImagePicker.UIImagePickerPreferredAssetRepresentationMode.Compatible,
     });
-    if (!result.canceled) setAffiche(result.assets[0].uri);
+    if (result.canceled) return;
+    const asset = result.assets[0];
+    if (!asset.base64) {
+      Alert.alert("Image illisible", "Cette image n'a pas pu être lue. Choisissez-en une autre.");
+      return;
+    }
+    // Filet de sécurité (iPhone seulement : sur Android, mimeType décrit
+    // l'original, pas le JPEG envoyé) : le serveur refuserait le HEIC.
+    if (Platform.OS === 'ios' && /hei[cf]/i.test(asset.mimeType || '')) {
+      Alert.alert("Format non pris en charge", "Cette image est au format HEIC. Choisissez une autre image, ou une capture d'écran de l'affiche.");
+      return;
+    }
+    setAffiche({ uri: asset.uri, base64: asset.base64 });
   };
 
   const handleSubmit = async () => {
@@ -190,11 +211,26 @@ function AddEventSheet({ visible, onClose, onAdd }) {
           headers: { "Content-Type": "application/json", "Authorization": `Bearer ${idToken}` },
           body: JSON.stringify({
             titre, dateHeure: dateObject.toISOString(), adresse: salle,
-            prix: prix || null, contact: contact || "", photoUrl: affiche || null,
+            prix: prix || null, contact: contact || "", afficheBase64: affiche ? affiche.base64 : null,
           }),
         }
       );
-      if (!response.ok) { const txt = await response.text(); console.log('❌', response.status, txt); throw new Error("Erreur serveur"); }
+      if (!response.ok) {
+        // Le formulaire (affiche comprise) reste rempli : il suffit de
+        // corriger si besoin, puis d'appuyer de nouveau sur « Créer ».
+        let corps = null;
+        try { corps = await response.json(); } catch (_) { /* réponse non JSON */ }
+        const code = corps && corps.code;
+        if (code === 'AFFICHE_NON_ENREGISTREE') {
+          Alert.alert("Affiche non enregistrée", "L'affiche n'a pas pu être enregistrée. Votre saisie est conservée : appuyez de nouveau sur « Créer » pour réessayer.");
+          return;
+        }
+        if (code === 'IMAGE_TROP_LOURDE' || code === 'IMAGE_FORMAT') {
+          Alert.alert("Affiche refusée", corps.error || "Choisissez une autre image.");
+          return;
+        }
+        throw new Error(`Erreur serveur ${response.status}`);
+      }
       Alert.alert("✅ Événement créé", "L'événement a bien été ajouté.");
       const months = ['JAN','FEV','MAR','AVR','MAI','JUN','JUL','AOU','SEP','OCT','NOV','DEC'];
       onAdd({
@@ -206,7 +242,7 @@ function AddEventSheet({ visible, onClose, onAdd }) {
         mois: months[dateObject.getMonth()],
         salle, adresse: salle, club: '', prix: prix || '',
         status: 'A venir', statut: 'A venir',
-        affiche: affiche || null, photo: affiche || null,
+        affiche: affiche ? affiche.uri : null, photo: affiche ? affiche.uri : null,
         description: '',
       });
       setTitre(''); setSalle(''); setPrix(''); setContact('');
@@ -311,7 +347,7 @@ function AddEventSheet({ visible, onClose, onAdd }) {
             <TouchableOpacity style={styles.imagePicker} onPress={pickImage}>
               <Text style={{ color: '#555' }}>{affiche ? "✅ Image sélectionnée — changer" : "📷 Choisir une image"}</Text>
             </TouchableOpacity>
-            {affiche && <Image source={{ uri: affiche }} style={styles.preview} />}
+            {affiche && <Image source={{ uri: affiche.uri }} style={styles.preview} />}
             <View style={{ height: 40 }} />
           </ScrollView>
         </KeyboardAvoidingView>
@@ -494,7 +530,8 @@ const styles = StyleSheet.create({
   fieldLabel: { fontSize: 14, fontWeight: '700', color: '#3A3A3C', marginBottom: 8, marginTop: 8 },
   input: { height: 48, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#E5E5EA', borderRadius: 10, paddingHorizontal: 14, fontSize: 15, color: '#1C1C1E', marginBottom: 8, justifyContent: 'center' },
   imagePicker: { padding: 15, backgroundColor: '#EEE', borderRadius: 10, alignItems: 'center', marginBottom: 8 },
-  preview: { width: '100%', height: 160, borderRadius: 10, marginTop: 8, resizeMode: 'cover' },
+  // Affiche montrée entière (souvent en portrait), comme elle sera publiée
+  preview: { width: '100%', height: 240, borderRadius: 10, marginTop: 8, resizeMode: 'contain', backgroundColor: '#F2F2F7' },
   cardPast: { opacity: 0.55 },
   cardHeaderPast: { backgroundColor: '#9E9E9E' },
   dateBadgePast: { backgroundColor: '#E0E0E0' },
