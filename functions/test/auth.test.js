@@ -52,6 +52,7 @@ const vraiNow = Date.now;
 let decalageHorloge = 0;
 Date.now = () => vraiNow() + decalageHorloge;
 const mailsEnvoyes = [];
+let echecSignature = false;
 function resetTables() {
   firestoreDocs = {};
   authUsers = {
@@ -64,6 +65,7 @@ function resetTables() {
   echecUpdateAirtable = false;
   echecGetUser = false;
   echecTransaction = false;
+  echecSignature = false;
   decalageHorloge = 0;
   mailsEnvoyes.length = 0;
   delete process.env.CHANGEMENT_EMAIL_OUVERT;
@@ -211,7 +213,15 @@ const mocks = {
       FieldValue: { serverTimestamp: () => "horodatage-serveur", increment: (n) => ({ increment: n }) },
       Timestamp: { fromMillis: (ms) => ({ toMillis: () => ms }) },
     }),
-    storage: () => ({ bucket: () => ({ name: "b", file: () => ({ save: async () => {}, makePublic: async () => {} }) }) }),
+    storage: () => ({ bucket: () => ({ name: "b", file: (nom) => ({
+      save: async () => { calls.push({ op: "storage.save", nom }); },
+      makePublic: async () => { calls.push({ op: "storage.makePublic", nom }); },
+      getSignedUrl: async (opts) => {
+        calls.push({ op: "storage.sign", nom, opts });
+        if (echecSignature) { const e = new Error(`Permission iam.serviceAccounts.signBlob denied on ${nom}`); e.code = 403; throw e; }
+        return [`https://storage.googleapis.com/b/${nom}?X-Goog-Signature=abc`];
+      },
+    }) }) }),
   },
 };
 const origLoad = Module._load;
@@ -775,6 +785,78 @@ async function test(name, f) {
     const r = await envoyerCode("tok-nouveau");
     assert.strictEqual(r.statusCode, 500);
     assert.strictEqual(mailsEnvoyes.length, 0);
+  });
+
+  // ===== A3 : photos privées (n° 4) =====
+  const PHOTO = Buffer.from("image").toString("base64");
+  const signatures = () => calls.filter((c) => c.op === "storage.sign");
+  const verifierLiensSignes = (attendus) => {
+    assert.ok(!calls.some((c) => c.op === "storage.makePublic"), "makePublic ne doit plus être appelé");
+    const sig = signatures();
+    assert.deepStrictEqual(sig.map((c) => c.nom.split("/")[0]).sort(), attendus.slice().sort());
+    for (const c of sig) {
+      assert.strictEqual(c.opts.version, "v4");
+      assert.strictEqual(c.opts.action, "read");
+      const duree = c.opts.expires - Date.now();
+      assert.ok(duree > 6 * 24 * 3600 * 1000 && duree <= 7 * 24 * 3600 * 1000, `durée ${duree}`);
+    }
+  };
+  const lienSigne = (champ) => champ && champ[0] && champ[0].url;
+  const preparerResoumission = () => {
+    firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr", airtableRecordId: COACH_ALICE };
+    tables["Boxeurs en attente"][0].fields["Statut de validation"] = "Refusé";
+  };
+  const echecsPhoto = () => calls.filter((c) => c.op === "log" && c.a[1] && c.a[1].event === "PHOTO_ECHEC");
+
+  await test("A3 : addBoxeurEnAttente → licence et photo privées, Airtable reçoit des liens signés", async () => {
+    const r = await call("addBoxeurEnAttente", "tok-alice", { nom: "X", photoLicenceBase64: PHOTO, photoBoxeurBase64: PHOTO });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    verifierLiensSignes(["licences", "boxeurs"]);
+    const f = calls.find((c) => c.op === "create").fields;
+    assert.ok(/^https:\/\/storage\.googleapis\.com\/b\/licences\/.+X-Goog-Signature=/.test(lienSigne(f["Photo de la licence"])));
+    assert.ok(/\/boxeurs\/.+X-Goog-Signature=/.test(lienSigne(f["Photo du boxeur"])));
+  });
+  await test("A3 : updateBoxeur → photo du boxeur privée, lien signé", async () => {
+    const r = await call("updateBoxeur", "tok-alice", { boxeurId: BOX_ALICE, photoBoxeurBase64: PHOTO });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    verifierLiensSignes(["boxeurs"]);
+    const p = calls.find((c) => c.op === "axios.patch");
+    assert.ok(/X-Goog-Signature=/.test(lienSigne(p.body.fields["Photo du boxeur"])));
+  });
+  await test("A3 : resoumettreBoxeur → licence et photo privées, liens signés", async () => {
+    preparerResoumission();
+    const r = await call("resoumettreBoxeur", "tok-alice", { boxeurId: ATTENTE_ALICE, nom: "X", photoLicenceBase64: PHOTO, photoBoxeurBase64: PHOTO });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    verifierLiensSignes(["licences", "boxeurs"]);
+    const u = calls.find((c) => c.op === "update" && c.table === "Boxeurs en attente");
+    assert.ok(/X-Goog-Signature=/.test(lienSigne(u.fields["Photo de la licence"])));
+  });
+  await test("A3 : signature impossible dans addBoxeurEnAttente → fiche créée sans photo (comme avant) + erreur journalisée sans uid", async () => {
+    echecSignature = true;
+    const r = await call("addBoxeurEnAttente", "tok-alice", { nom: "X", photoLicenceBase64: PHOTO });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.deepStrictEqual(calls.find((c) => c.op === "create").fields["Photo de la licence"], []);
+    const logs = echecsPhoto();
+    assert.strictEqual(logs.length, 1);
+    assert.strictEqual(logs[0].a[1].fonction, "addBoxeurEnAttente");
+    assert.strictEqual(logs[0].a[1].dossier, "licences");
+    assert.strictEqual(logs[0].a[1].code, 403);
+    assert.ok(!JSON.stringify(logs[0].a).includes("uidAlice"), JSON.stringify(logs[0].a));
+  });
+  await test("A3 : signature impossible dans updateBoxeur → modification faite sans photo + erreur journalisée", async () => {
+    echecSignature = true;
+    const r = await call("updateBoxeur", "tok-alice", { boxeurId: BOX_ALICE, nom: "Ok", photoBoxeurBase64: PHOTO });
+    assert.strictEqual(r.statusCode, 200);
+    assert.ok(!("Photo du boxeur" in calls.find((c) => c.op === "axios.patch").body.fields));
+    assert.strictEqual(echecsPhoto()[0].a[1].fonction, "updateBoxeur");
+  });
+  await test("A3 : signature impossible dans resoumettreBoxeur → 500 (comme avant) + erreur journalisée, rien modifié", async () => {
+    preparerResoumission();
+    echecSignature = true;
+    const r = await call("resoumettreBoxeur", "tok-alice", { boxeurId: ATTENTE_ALICE, photoLicenceBase64: PHOTO });
+    assert.strictEqual(r.statusCode, 500);
+    assert.ok(!calls.some((c) => c.op === "update"));
+    assert.strictEqual(echecsPhoto()[0].a[1].fonction, "resoumettreBoxeur");
   });
 
   console.log(results.join("\n"));

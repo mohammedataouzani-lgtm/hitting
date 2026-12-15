@@ -86,6 +86,35 @@ const creerBaseAirtable = () =>
   new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
     .base(process.env.AIRTABLE_BASE_ID_SECURE);
 
+// ----- Photos de licence et de boxeurs (n° 4) -----
+// Le fichier reste privé dans Storage. Airtable reçoit un lien signé et copie
+// le fichier sur ses propres serveurs : c'est cette copie que l'app affiche.
+// V4 : 7 jours au plus. On garde une marge d'une heure sous ce maximum.
+const VALIDITE_LIEN_PHOTO_MS = 7 * 24 * 60 * 60 * 1000 - 60 * 60 * 1000;
+
+// Enregistre une photo (base64) dans `dossier` et renvoie le lien signé.
+// En cas d'échec : erreur explicite dans les journaux (nom de la fonction,
+// dossier, code d'erreur ; sans uid ni nom de fichier), puis l'erreur remonte.
+async function enregistrerPhotoPrivee(base64, dossier, uid, fonction) {
+  try {
+    const file = admin.storage().bucket().file(`${dossier}/${uid}_${Date.now()}.jpg`);
+    await file.save(Buffer.from(base64, "base64"), { metadata: { contentType: "image/jpeg" } });
+    const [url] = await file.getSignedUrl({
+      version: "v4",
+      action: "read",
+      expires: Date.now() + VALIDITE_LIEN_PHOTO_MS,
+    });
+    return url;
+  } catch (err) {
+    logger.error(`❌ ${fonction} : photo non enregistrée (dossier ${dossier})`, {
+      event: "PHOTO_ECHEC", fonction, dossier,
+      code: err.code || null,
+      erreur: String(err.message || "").split(uid).join("<uid>"),
+    });
+    throw err;
+  }
+}
+
 // Repli quand l'e-mail du jeton ne désigne aucune fiche Coach (adresse changée
 // dans Firebase Auth mais pas dans Airtable) : fiche coaches/{uid}.airtableRecordId,
 // acceptée seulement si elle porte le Firebase UID du jeton.
@@ -461,9 +490,10 @@ exports.addBoxeurEnAttente = onRequest({
     const clubId = clubsCoach[0] || null;
     const { nom, prenom, dateNaissance, sexe, categoriePoids, poids, niveau, numeroLicence, photoLicenceBase64, photoBoxeurBase64, victoires, defaites, nuls, ko } = req.body || {};
     let photoUrl = null;
-    if (photoLicenceBase64) { try { const bucket = admin.storage().bucket(); const fileName = `licences/${firebaseUID}_${Date.now()}.jpg`; const file = bucket.file(fileName); await file.save(Buffer.from(photoLicenceBase64, 'base64'), { metadata: { contentType: 'image/jpeg' } }); await file.makePublic(); photoUrl = `https://storage.googleapis.com/${bucket.name}/${fileName}`; } catch (photoError) { console.error('❌ Erreur upload photo:', photoError.message); } }
+    // Un échec d'envoi reste sans effet sur la création (journalisé) : à revoir à l'étape B4 (n° 15).
+    if (photoLicenceBase64) { try { photoUrl = await enregistrerPhotoPrivee(photoLicenceBase64, "licences", firebaseUID, "addBoxeurEnAttente"); } catch (photoError) { /* journalisé */ } }
     let photoBoxeurUrl = null;
-    if (photoBoxeurBase64) { try { const bucket = admin.storage().bucket(); const fileName = `boxeurs/${firebaseUID}_${Date.now()}.jpg`; const file = bucket.file(fileName); await file.save(Buffer.from(photoBoxeurBase64, 'base64'), { metadata: { contentType: 'image/jpeg' } }); await file.makePublic(); photoBoxeurUrl = `https://storage.googleapis.com/${bucket.name}/${fileName}`; } catch (photoError) { console.error('❌ Erreur upload photo du boxeur:', photoError.message); } }
+    if (photoBoxeurBase64) { try { photoBoxeurUrl = await enregistrerPhotoPrivee(photoBoxeurBase64, "boxeurs", firebaseUID, "addBoxeurEnAttente"); } catch (photoError) { /* journalisé */ } }
    const record = await base("Boxeurs en attente").create({
   "Nom": nom || "",
   "Prénom": prenom || "",
@@ -867,7 +897,7 @@ exports.updateBoxeur = onRequest({
     if (!coachsDuBoxeur.includes(auth.coach.id)) return res.status(403).json({ error: "Ce boxeur n'appartient pas à ce coach" });
 
     let photoBoxeurUrl = null;
-    if (photoBoxeurBase64) { try { const bucket = admin.storage().bucket(); const fileName = `boxeurs/${firebaseUID}_${Date.now()}.jpg`; const file = bucket.file(fileName); await file.save(Buffer.from(photoBoxeurBase64, 'base64'), { metadata: { contentType: 'image/jpeg' } }); await file.makePublic(); photoBoxeurUrl = `https://storage.googleapis.com/${bucket.name}/${fileName}`; } catch (photoError) { console.error('❌ Erreur upload photo boxeur:', photoError.message); } }
+    if (photoBoxeurBase64) { try { photoBoxeurUrl = await enregistrerPhotoPrivee(photoBoxeurBase64, "boxeurs", firebaseUID, "updateBoxeur"); } catch (photoError) { /* journalisé ; échec sans effet, à revoir à l'étape B4 */ } }
     const fields = {};
     if (nom !== undefined) fields["Nom du boxeur"] = nom;
     if (prenom !== undefined) fields["Prénom"] = prenom;
@@ -929,14 +959,8 @@ exports.resoumettreBoxeur = onRequest({
 
     // Photos : remplacées seulement si le coach en a choisi une nouvelle,
     // sinon on n'envoie pas le champ et Airtable garde la photo existante.
-    const uploadPhoto = async (base64, dossier) => {
-      const bucket = admin.storage().bucket();
-      const fileName = `${dossier}/${firebaseUID}_${Date.now()}.jpg`;
-      const file = bucket.file(fileName);
-      await file.save(Buffer.from(base64, "base64"), { metadata: { contentType: "image/jpeg" } });
-      await file.makePublic();
-      return `https://storage.googleapis.com/${bucket.name}/${fileName}`;
-    };
+    // Une erreur d'envoi remonte (réponse 500), comme avant.
+    const uploadPhoto = (base64, dossier) => enregistrerPhotoPrivee(base64, dossier, firebaseUID, "resoumettreBoxeur");
 
     const fields = {
       "Nom": nom || "",
