@@ -1,11 +1,12 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import {
   View, Text, ScrollView, TouchableOpacity, StyleSheet, Image,
-  TextInput, Platform, StatusBar, Dimensions, Animated, PanResponder,
+  TextInput, Platform, StatusBar, Dimensions, Animated,
   Modal, TouchableWithoutFeedback, KeyboardAvoidingView, Alert, ActivityIndicator,
   Keyboard,
 } from 'react-native';
 import { TAB_BAR_HEIGHT } from './components/BottomTabBar';
+import useGlissementFermeture from './components/useGlissementFermeture';
 import { getAuth } from 'firebase/auth';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import * as ImagePicker from 'expo-image-picker';
@@ -68,12 +69,8 @@ function EventDetailsBottomSheet({ visible, event, onClose }) {
     if (visible && event) { translateY.setValue(BOTTOM_SHEET_MAX_HEIGHT); open(); }
   }, [visible, event, open, translateY]);
 
-  const panResponder = useRef(PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
-    onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 5,
-    onPanResponderMove: (_, g) => { if (g.dy > 0) translateY.setValue(g.dy); },
-    onPanResponderRelease: (_, g) => { if (g.dy > 120 || g.vy > 0.5) close(); else open(); },
-  })).current;
+  // Glisser pour fermer : seulement depuis la poignée (les touchers de la feuille passent)
+  const panResponder = useGlissementFermeture(translateY, close, open);
 
   if (!visible || !event) return null;
 
@@ -82,8 +79,8 @@ function EventDetailsBottomSheet({ visible, event, onClose }) {
       <TouchableWithoutFeedback onPress={close}>
         <View style={bs.overlay} />
       </TouchableWithoutFeedback>
-      <Animated.View style={[bs.sheet, { height: BOTTOM_SHEET_MAX_HEIGHT, transform: [{ translateY }] }]} {...panResponder.panHandlers}>
-        <View style={bs.handleRow}><View style={bs.handle} /></View>
+      <Animated.View style={[bs.sheet, { height: BOTTOM_SHEET_MAX_HEIGHT, transform: [{ translateY }] }]}>
+        <View style={bs.handleRow} {...panResponder.panHandlers}><View style={bs.handle} /></View>
         <ScrollView showsVerticalScrollIndicator={false} bounces={false} contentContainerStyle={bs.scrollContent}>
           {(event.affiche || event.photo) ? (
             <View style={bs.posterContainer}>
@@ -509,7 +506,8 @@ const styles = StyleSheet.create({
 const bs = StyleSheet.create({
   overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.5)' },
   sheet: { position: 'absolute', bottom: 0, left: 0, right: 0, backgroundColor: '#F7F7F7', borderTopLeftRadius: 24, borderTopRightRadius: 24, shadowColor: '#000', shadowOffset: { width: 0, height: -4 }, shadowOpacity: 0.15, shadowRadius: 12, elevation: 24 },
-  handleRow: { alignItems: 'center', paddingTop: 12, paddingBottom: 8 },
+  // Zone de glissement : 44 pt de haut au minimum
+  handleRow: { alignItems: 'center', justifyContent: 'center', minHeight: 44, paddingTop: 12, paddingBottom: 8 },
   handle: { width: 44, height: 5, borderRadius: 3, backgroundColor: '#C7C7CC' },
   scrollContent: { paddingHorizontal: 20, paddingBottom: 20 },
   posterContainer: { width: '100%', aspectRatio: 3 / 4, borderRadius: 16, overflow: 'hidden', backgroundColor: '#E0E0E0', marginBottom: 16 },

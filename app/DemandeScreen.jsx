@@ -1,7 +1,7 @@
 import React, { useState, useRef, useCallback } from 'react';
 import {
   View, Text, StyleSheet, Image, TouchableOpacity, ScrollView,
-  StatusBar, Dimensions, Modal, Animated, PanResponder,
+  StatusBar, Dimensions, Modal, Animated,
   TouchableWithoutFeedback, TextInput, Platform, Alert,
   ActivityIndicator, KeyboardAvoidingView,
 } from 'react-native';
@@ -9,6 +9,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { getAuth } from 'firebase/auth';
 import { getFirestore, doc, getDoc } from 'firebase/firestore';
 import DateTimePicker from '@react-native-community/datetimepicker';
+import useGlissementFermeture from './components/useGlissementFermeture';
 
 const { width, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const SHEET_HEIGHT = SCREEN_HEIGHT * 0.75;
@@ -39,12 +40,8 @@ function AdversaireSheet({ visible, match, boxer, onClose, onDemandePress }) {
     if (visible) { translateY.setValue(SHEET_HEIGHT); open(); }
   }, [visible]);
 
-  const panResponder = useRef(PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
-    onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 5,
-    onPanResponderMove: (_, g) => { if (g.dy > 0) translateY.setValue(g.dy); },
-    onPanResponderRelease: (_, g) => { if (g.dy > 100 || g.vy > 0.5) close(); else open(); },
-  })).current;
+  // Glisser pour fermer : seulement depuis la poignée (les touchers de la feuille passent)
+  const panResponder = useGlissementFermeture(translateY, close, open);
 
   if (!visible || !match) return null;
 
@@ -58,8 +55,8 @@ function AdversaireSheet({ visible, match, boxer, onClose, onDemandePress }) {
         </TouchableWithoutFeedback>
       </Animated.View>
 
-      <Animated.View style={[s.sheet, { transform: [{ translateY }] }]} {...panResponder.panHandlers}>
-        <View style={s.handleBar} />
+      <Animated.View style={[s.sheet, { transform: [{ translateY }] }]}>
+        <View style={s.handleZone} {...panResponder.panHandlers}><View style={s.handleBar} /></View>
 
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={s.sheetBody}>
           <View style={s.vsRow}>
@@ -350,6 +347,8 @@ export { AdversaireSheet, FormulaireDemande };
 const s = StyleSheet.create({
   backdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.5)' },
   sheet: { position: 'absolute', bottom: 0, left: 0, right: 0, height: SHEET_HEIGHT, backgroundColor: '#fff', borderTopLeftRadius: 24, borderTopRightRadius: 24, shadowColor: '#000', shadowOffset: { width: 0, height: -4 }, shadowOpacity: 0.15, shadowRadius: 20, elevation: 20 },
+  // Zone de glissement : 44 pt de haut au minimum
+  handleZone: { minHeight: 44, justifyContent: 'center' },
   handleBar: { width: 40, height: 4, borderRadius: 2, backgroundColor: '#E0E0E0', alignSelf: 'center', marginTop: 12, marginBottom: 4 },
   sheetBody: { paddingHorizontal: 20, paddingTop: 12, paddingBottom: 32 },
   vsRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 24 },

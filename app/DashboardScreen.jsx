@@ -9,7 +9,6 @@ import {
   Platform,
   StatusBar,
   Animated,
-  PanResponder,
   Modal,
   TouchableWithoutFeedback,
   FlatList,
@@ -24,6 +23,7 @@ import { doc, getDoc, getFirestore } from 'firebase/firestore';
 import { useNotifications } from '../NotificationContext';
 import { TAB_BAR_HEIGHT } from './components/BottomTabBar';
 import LogoChargement from './components/LogoChargement';
+import useGlissementFermeture from './components/useGlissementFermeture';
 
 const { width, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const BOTTOM_SHEET_MAX_HEIGHT = SCREEN_HEIGHT * 0.85;
@@ -78,33 +78,6 @@ function formatDateSouhaitee(isoString) {
   const month = String(d.getUTCMonth() + 1).padStart(2, '0');
   const year = d.getUTCFullYear();
   return `${day}/${month}/${year}`;
-}
-
-// ─────────────────────────────────────────────
-// GLISSER LA POIGNÉE VERS LE BAS POUR FERMER UNE FEUILLE
-// Les panHandlers ne sont attachés qu'à la poignée (handleRow, 44 pt) : les
-// éléments de liste et les boutons de la feuille reçoivent toujours les
-// touchers. Avant, le PanResponder couvrait toute la feuille et prenait un
-// simple toucher pour un balayage : sur iPhone, la feuille se fermait.
-// ─────────────────────────────────────────────
-function useGlissementFermeture(translateY, close, open) {
-  // Toujours les dernières versions de close / open (le PanResponder est créé une fois)
-  const actions = useRef({ close, open });
-  actions.current = { close, open };
-  return useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => false,
-      // Seulement un mouvement vertical vers le bas
-      onMoveShouldSetPanResponder: (_, g) => g.dy > 10 && Math.abs(g.dy) > Math.abs(g.dx),
-      onPanResponderMove: (_, g) => { if (g.dy > 0) translateY.setValue(g.dy); },
-      onPanResponderRelease: (_, g) => {
-        if (g.dy > 120 || (g.vy > 0.5 && g.dy > 40)) actions.current.close();
-        else actions.current.open();
-      },
-      // Geste interrompu par le système : la feuille revient en place
-      onPanResponderTerminate: () => actions.current.open(),
-    })
-  ).current;
 }
 
 // ─────────────────────────────────────────────
