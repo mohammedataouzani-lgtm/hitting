@@ -7,6 +7,7 @@ import {
 import { LinearGradient } from 'expo-linear-gradient';
 import { getAuth } from 'firebase/auth';
 import * as ImagePicker from 'expo-image-picker';
+import useHauteurFeuille from './components/useHauteurFeuille';
 
 const { width, height } = Dimensions.get('window');
 const SHEET_HEIGHT = height * 0.85;
@@ -15,6 +16,8 @@ const SHEET_HEIGHT = height * 0.85;
 // EDIT SHEET
 // ─────────────────────────────────────────────
 export function EditBoxeurSheet({ visible, onClose, boxer, onSave }) {
+  // 85 % de l'écran, sans jamais passer sous la barre d'état ni l'encoche
+  const hauteurFeuille = useHauteurFeuille(0.85);
   const slideAnim = useRef(new Animated.Value(height)).current;
   const backdropAnim = useRef(new Animated.Value(0)).current;
 
@@ -111,10 +114,16 @@ export function EditBoxeurSheet({ visible, onClose, boxer, onSave }) {
         <Animated.View style={[es.backdrop, { opacity: backdropAnim }]}>
           <Pressable style={{ flex: 1 }} onPress={handleClose} />
         </Animated.View>
-        <Animated.View style={[es.sheet, { transform: [{ translateY: slideAnim }] }]}>
+        <Animated.View style={[es.sheet, { height: hauteurFeuille, transform: [{ translateY: slideAnim }] }]}>
           <View style={es.handleBar} />
           <View style={es.sheetHeader}>
-            <TouchableOpacity onPress={handleClose} style={es.closeBtn}>
+            <TouchableOpacity
+              onPress={handleClose}
+              style={es.closeBtn}
+              hitSlop={4}
+              accessibilityRole="button"
+              accessibilityLabel="Fermer"
+            >
               <Text style={es.closeBtnTxt}>✕</Text>
             </TouchableOpacity>
             <Text style={es.sheetTitle}>Modifier le boxeur</Text>

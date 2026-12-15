@@ -24,6 +24,7 @@ import { useNotifications } from '../NotificationContext';
 import { TAB_BAR_HEIGHT } from './components/BottomTabBar';
 import LogoChargement from './components/LogoChargement';
 import useGlissementFermeture from './components/useGlissementFermeture';
+import useHauteurFeuille from './components/useHauteurFeuille';
 
 const { width, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const BOTTOM_SHEET_MAX_HEIGHT = SCREEN_HEIGHT * 0.85;
@@ -85,6 +86,8 @@ function formatDateSouhaitee(isoString) {
 // ─────────────────────────────────────────────
 function BilanBottomSheet({ visible, onClose, stats }) {
   const translateY = useRef(new Animated.Value(BOTTOM_SHEET_MAX_HEIGHT)).current;
+  // 85 % de l'écran, sans jamais passer sous la barre d'état ni l'encoche
+  const hauteurFeuille = useHauteurFeuille(0.85);
 
   const open = useCallback(() => {
     Animated.spring(translateY, { toValue: 0, useNativeDriver: true, bounciness: 4 }).start();
@@ -130,7 +133,7 @@ function BilanBottomSheet({ visible, onClose, stats }) {
         <View style={bs.overlay} />
       </TouchableWithoutFeedback>
 
-      <Animated.View style={[bs.sheet, { height: BOTTOM_SHEET_MAX_HEIGHT, transform: [{ translateY }] }]}>
+      <Animated.View style={[bs.sheet, { height: hauteurFeuille, transform: [{ translateY }] }]}>
         <View style={bs.handleRow} {...panResponder.panHandlers}><View style={bs.handle} /></View>
 
         <ScrollView showsVerticalScrollIndicator={false} bounces={false} style={bs.scrollContent}>
@@ -188,6 +191,8 @@ function BilanBottomSheet({ visible, onClose, stats }) {
 // ─────────────────────────────────────────────
 function EvenementDetailBottomSheet({ visible, onClose, eventInfo, onVoirEvenements, onVoirDemandes }) {
   const translateY = useRef(new Animated.Value(SCREEN_HEIGHT)).current;
+  // Feuille à la taille de son contenu, limitée sous la zone sûre (le contenu défile au-delà)
+  const hauteurMax = useHauteurFeuille(1);
 
   const open = useCallback(() => {
     Animated.spring(translateY, { toValue: 0, useNativeDriver: true, bounciness: 4 }).start();
@@ -211,14 +216,16 @@ function EvenementDetailBottomSheet({ visible, onClose, eventInfo, onVoirEveneme
         <View style={eds.overlay} />
       </TouchableWithoutFeedback>
 
-      <Animated.View style={[eds.sheet, { transform: [{ translateY }] }]}>
+      <Animated.View style={[eds.sheet, { maxHeight: hauteurMax, transform: [{ translateY }] }]}>
         <View style={eds.handleRow} {...panResponder.panHandlers}><View style={eds.handle} /></View>
-        <EvenementDetailContenu
-          eventInfo={eventInfo}
-          fermer={close}
-          onVoirEvenements={onVoirEvenements}
-          onVoirDemandes={onVoirDemandes}
-        />
+        <ScrollView style={{ flexGrow: 0 }} bounces={false} showsVerticalScrollIndicator={false}>
+          <EvenementDetailContenu
+            eventInfo={eventInfo}
+            fermer={close}
+            onVoirEvenements={onVoirEvenements}
+            onVoirDemandes={onVoirDemandes}
+          />
+        </ScrollView>
       </Animated.View>
     </Modal>
   );
@@ -332,6 +339,8 @@ const eds = StyleSheet.create({
 // ─────────────────────────────────────────────
 function DayEventsListModal({ visible, onClose, events, onVoirEvenements, onVoirDemandes }) {
   const translateY = useRef(new Animated.Value(SCREEN_HEIGHT)).current;
+  // Feuille à la taille de son contenu, limitée sous la zone sûre (le contenu défile au-delà)
+  const hauteurMax = useHauteurFeuille(1);
   const [evenementChoisi, setEvenementChoisi] = useState(null);
 
   // Chaque ouverture repart de la liste
@@ -364,9 +373,10 @@ function DayEventsListModal({ visible, onClose, events, onVoirEvenements, onVoir
         <View style={dl.overlay} />
       </TouchableWithoutFeedback>
 
-      <Animated.View style={[dl.sheet, { transform: [{ translateY }] }]}>
+      <Animated.View style={[dl.sheet, { maxHeight: hauteurMax, transform: [{ translateY }] }]}>
         <View style={dl.handleRow} {...panResponder.panHandlers}><View style={dl.handle} /></View>
 
+        <ScrollView style={{ flexGrow: 0 }} bounces={false} showsVerticalScrollIndicator={false}>
         {evenementChoisi ? (
           <>
             <TouchableOpacity
@@ -413,6 +423,7 @@ function DayEventsListModal({ visible, onClose, events, onVoirEvenements, onVoir
         <View style={{ height: 20 }} />
           </>
         )}
+        </ScrollView>
       </Animated.View>
     </Modal>
   );

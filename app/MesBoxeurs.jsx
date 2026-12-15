@@ -11,6 +11,7 @@ import { Keyboard } from "react-native";
 import DateTimePicker from "@react-native-community/datetimepicker";
 import { useFocusEffect } from "@react-navigation/native";
 import { EditBoxeurSheet } from "./FicheBoxeur";
+import useHauteurFeuille from "./components/useHauteurFeuille";
 import {
   View,
   Text,
@@ -187,6 +188,8 @@ const isoVersDateFormulaire = (iso) => {
 // Avec `boxeurARenvoyer` (fiche refusée) : formulaire prérempli, puis renvoi
 // de la même fiche en validation (resoumettreBoxeur) et appel de `onResent`.
 function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) {
+  // 90 % de l'écran, sans jamais passer sous la barre d'état ni l'encoche
+  const hauteurFeuille = useHauteurFeuille(0.9);
   const modeRenvoi = !!boxeurARenvoyer;
   const slideAnim = useRef(new Animated.Value(height)).current;
   const backdropAnim = useRef(new Animated.Value(0)).current;
@@ -620,11 +623,17 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
       </Animated.View>
 
       <Animated.View
-        style={[s.sheet, { transform: [{ translateY: slideAnim }] }]}
+        style={[s.sheet, { height: hauteurFeuille, transform: [{ translateY: slideAnim }] }]}
       >
         <View style={s.handleBar} />
         <View style={s.sheetHeader}>
-          <TouchableOpacity onPress={handleClose} style={s.closeBtn}>
+          <TouchableOpacity
+            onPress={handleClose}
+            style={s.closeBtn}
+            hitSlop={4}
+            accessibilityRole="button"
+            accessibilityLabel="Fermer"
+          >
             <Text style={s.closeBtnTxt}>✕</Text>
           </TouchableOpacity>
           <Text style={s.sheetTitle}>

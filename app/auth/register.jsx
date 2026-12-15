@@ -20,6 +20,8 @@ import { getAuth } from 'firebase/auth';
 import { getClubsFromFirestore } from '../../services/firebase';
 import { useAuth } from '../../AuthContext';
 import CguAcceptancePopup from '../CguAcceptancePopup';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import useHauteurFeuille from '../components/useHauteurFeuille';
 
 // Minuscules, sans accents ni ponctuation : "trinité" trouve "BOXING CLUB TRINITE",
 // "saint georges" trouve "VILLENEUVE SAINT-GEORGES BOXE ANGLAISE"
@@ -54,6 +56,10 @@ export default function RegisterScreen({ navigation }) {
   const [telephone, setTelephone] = useState('');
   const [numeroLicence, setNumeroLicence] = useState('');
   const [showClubModal, setShowClubModal] = useState(false);
+  // Feuille des clubs : jamais plus haute que l'écran moins la zone sûre (barre
+  // d'état, encoche, Dynamic Island), sinon la croix passe sous l'heure.
+  const hauteurMaxClubs = useHauteurFeuille(1);
+  const insets = useSafeAreaInsets();
   const [clubSearch, setClubSearch] = useState('');
 
   // Index de recherche calculé une fois par chargement de la liste (~1200 clubs)
@@ -339,12 +345,18 @@ export default function RegisterScreen({ navigation }) {
             </TouchableOpacity>
           </View>
         </ScrollView>
-        <Modal visible={showClubModal} animationType="slide" transparent={true}>
+        <Modal visible={showClubModal} animationType="slide" transparent={true} onRequestClose={closeClubModal}>
           <View style={styles.modalOverlay}>
-            <View style={styles.modalContent}>
+            <View style={[styles.modalContent, { maxHeight: hauteurMaxClubs, paddingBottom: insets.bottom }]}>
               <View style={styles.modalHeader}>
-                <Text style={styles.modalTitle}>Sélectionner votre club</Text>
-                <TouchableOpacity onPress={closeClubModal}>
+                <Text style={styles.modalTitle} accessibilityRole="header">Sélectionner votre club</Text>
+                <TouchableOpacity
+                  onPress={closeClubModal}
+                  style={styles.modalCloseZone}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Fermer la liste des clubs"
+                >
                   <Text style={styles.modalClose}>✕</Text>
                 </TouchableOpacity>
               </View>
@@ -427,10 +439,13 @@ const styles = StyleSheet.create({
   dropdownButton: { backgroundColor: '#f5f5f5', borderRadius: 8, padding: 16, borderWidth: 1, borderColor: '#ddd', marginBottom: 12 },
   dropdownButtonText: { fontSize: 16, color: '#999' },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' },
-  modalContent: { backgroundColor: '#fff', borderTopLeftRadius: 16, borderTopRightRadius: 16, maxHeight: '100%', paddingTop: 16 },
+  // maxHeight calculé dans le composant (useHauteurFeuille)
+  modalContent: { backgroundColor: '#fff', borderTopLeftRadius: 16, borderTopRightRadius: 16, paddingTop: 16 },
   modalHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 24, paddingBottom: 16, borderBottomWidth: 1, borderBottomColor: '#eee' },
   modalTitle: { fontSize: 18, fontWeight: '600', color: '#000' },
   modalClose: { fontSize: 24, color: '#666' },
+  // Zone d'appui de la croix : 44 × 44 au moins (plus hitSlop)
+  modalCloseZone: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center', marginRight: -10 },
   clubItem: { paddingHorizontal: 24, paddingVertical: 16, borderBottomWidth: 1, borderBottomColor: '#f0f0f0' },
   clubItemName: { fontSize: 16, fontWeight: '600', color: '#000', marginBottom: 4 },
   clubItemDetails: { fontSize: 14, color: '#999' },
