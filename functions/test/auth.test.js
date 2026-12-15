@@ -32,6 +32,9 @@ const TOKENS = {
   "tok-fantome": { uid: "uidFantome", email: "fantome@club.fr", email_verified: false },
   // Nouveau coach qui vient de valider son code (jeton non rafraîchi)
   "tok-nouveau": { uid: "uidNouveau", email: "nouveau@club.fr", email_verified: false },
+  // Même adresse, autre compte (compte supprimé puis recréé)
+  "tok-nouveau-bis": { uid: "uidNouveauBis", email: "Nouveau@Club.fr", email_verified: false },
+  "tok-autre": { uid: "uidAutre", email: "autre@club.fr", email_verified: false },
 };
 const ID = (n) => "rec" + String(n).padStart(14, "0");
 const COACH_ALICE = ID(1), COACH_BOB = ID(2);
@@ -43,7 +46,12 @@ const DEMANDE = ID(30), RESULTAT = ID(40), MATCH = ID(50), ATTENTE_ALICE = ID(60
 // Document coach piégé, servi pour tout chemin absent de firestoreDocs :
 // e-mail, fiche Airtable et club d'un autre coach.
 const DOC_PIEGE = { email: "victime@club.fr", airtableRecordId: COACH_BOB, clubId: CLUB_PIRATE };
-let tables, firestoreDocs, authUsers, echecUpdateAirtable, echecGetUser;
+let tables, firestoreDocs, authUsers, echecUpdateAirtable, echecGetUser, echecTransaction;
+// Horloge simulée : Date.now() avance de `decalageHorloge` ms
+const vraiNow = Date.now;
+let decalageHorloge = 0;
+Date.now = () => vraiNow() + decalageHorloge;
+const mailsEnvoyes = [];
 function resetTables() {
   firestoreDocs = {};
   authUsers = {
@@ -55,6 +63,9 @@ function resetTables() {
   };
   echecUpdateAirtable = false;
   echecGetUser = false;
+  echecTransaction = false;
+  decalageHorloge = 0;
+  mailsEnvoyes.length = 0;
   delete process.env.CHANGEMENT_EMAIL_OUVERT;
   tables = {
     Coach: [
@@ -127,8 +138,12 @@ const mocks = {
   "firebase-functions/v2/firestore": { onDocumentCreated: (o, h) => h },
   "firebase-functions/v2": { setGlobalOptions: () => {} },
   "firebase-functions/v2/scheduler": { onSchedule: (o, h) => h },
-  "firebase-functions": { logger: { error: (...a) => calls.push({ op: "log", a }), info: () => {} } },
-  nodemailer: { createTransport: () => ({}) },
+  "firebase-functions": { logger: {
+    error: (...a) => calls.push({ op: "log", a }),
+    warn: (...a) => calls.push({ op: "warn", a }),
+    info: () => {},
+  } },
+  nodemailer: { createTransport: () => ({ sendMail: async (m) => { mailsEnvoyes.push(m); return {}; } }) },
   axios: {
     post: async (url, body) => { calls.push({ op: "axios.post", url, body }); return { data: { id: ID(98) } }; },
     patch: async (url, body) => { calls.push({ op: "axios.patch", url, body }); return { data: {} }; },
@@ -162,6 +177,7 @@ const mocks = {
           path: p,
           get: async () => { const d = data(); return { exists: !!d, data: () => d, get: (k) => (d ? d[k] : undefined) }; },
           update: async (v) => { calls.push({ op: "fs.update", p, v }); },
+          set: async (v) => { calls.push({ op: "fs.set", p, v }); firestoreDocs[p] = v; },
           delete: async () => calls.push({ op: "fs.delete", p }),
         };
       },
@@ -180,11 +196,21 @@ const mocks = {
         };
         return q;
       },
-      runTransaction: async (f) => f({
-        get: async (ref) => ref.get(),
-        set: (ref, v) => calls.push({ op: "tx.set", p: ref.path, v }),
-      }),
-    }), { FieldValue: {}, Timestamp: {} }),
+      runTransaction: async (f) => {
+        if (echecTransaction) throw new Error("Firestore indisponible");
+        // Écritures appliquées à la fin, comme une vraie transaction
+        const ecritures = [];
+        const resultat = await f({
+          get: async (ref) => ref.get(),
+          set: (ref, v) => { calls.push({ op: "tx.set", p: ref.path, v }); ecritures.push([ref.path, v]); },
+        });
+        for (const [p, v] of ecritures) firestoreDocs[p] = v;
+        return resultat;
+      },
+    }), {
+      FieldValue: { serverTimestamp: () => "horodatage-serveur", increment: (n) => ({ increment: n }) },
+      Timestamp: { fromMillis: (ms) => ({ toMillis: () => ms }) },
+    }),
     storage: () => ({ bucket: () => ({ name: "b", file: () => ({ save: async () => {}, makePublic: async () => {} }) }) }),
   },
 };
@@ -195,14 +221,14 @@ Module._load = function (request, ...rest) { return mocks[request] || origLoad.c
 const consoleLog = console.log;
 const fns = require(path.join(__dirname, "..", "index.js"));
 
-async function call(fn, token, body = {}) {
+async function call(fn, token, body = {}, entetes = {}) {
   const res = {
     statusCode: 200, body: null, set() {},
     status(c) { this.statusCode = c; return this; },
     json(b) { this.body = b; return this; },
     send(b) { this.body = b; return this; },
   };
-  const req = { method: "POST", headers: token ? { authorization: `Bearer ${token}` } : {}, body, query: {} };
+  const req = { method: "POST", headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...entetes }, body, query: {} };
   calls.length = 0;
   console.log = () => {};
   try { await fns[fn](req, res); } finally { console.log = consoleLog; }
@@ -634,6 +660,121 @@ async function test(name, f) {
     process.env.CHANGEMENT_EMAIL_OUVERT = "1";
     refusNonVerifie(await call("changerEmailCoach", "tok-carole", { nouvelEmail: "x@club.fr" }));
     assert.deepStrictEqual(ecritures(), []);
+  });
+
+  // ===== A1 : limites d'envoi des codes (n° 13) =====
+  const envoyerCode = (token, ip = "203.0.113.10", autresEntetes = {}) =>
+    call("sendVerificationCode", token, {}, { "x-forwarded-for": `${ip}, 10.0.0.1`, ...autresEntetes });
+  const refusLimite = (r) => {
+    assert.strictEqual(r.statusCode, 429, JSON.stringify(r.body));
+    assert.strictEqual(r.body.code, "LIMITE_ENVOI_CODE");
+    assert.ok(typeof r.body.error === "string" && r.body.error.length > 0);
+    assert.ok(Number.isInteger(r.body.reessayerDansSecondes) && r.body.reessayerDansSecondes > 0);
+  };
+  const codeEnregistre = (uid) => (firestoreDocs[`emailVerifications/${uid}`] || {}).code;
+  // Simule n envois espacés de `pasMs` pour un compte, en avançant l'horloge
+  const envoisSuccessifs = async (token, n, pasMs, ip) => {
+    for (let i = 0; i < n; i++) {
+      const r = await envoyerCode(token, ip);
+      assert.strictEqual(r.statusCode, 200, `envoi ${i + 1} : ${JSON.stringify(r.body)}`);
+      decalageHorloge += pasMs;
+    }
+  };
+
+  await test("A1 : premier envoi → 200, un e-mail, code à 6 chiffres enregistré", async () => {
+    const r = await envoyerCode("tok-nouveau");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.strictEqual(mailsEnvoyes.length, 1);
+    assert.strictEqual(mailsEnvoyes[0].to, "nouveau@club.fr");
+    assert.ok(/^\d{6}$/.test(codeEnregistre("uidNouveau")));
+  });
+  await test("A1 : deuxième demande sous 60 s → 429, aucun e-mail, le premier code reste valable", async () => {
+    await envoyerCode("tok-nouveau");
+    const premierCode = codeEnregistre("uidNouveau");
+    decalageHorloge += 30 * 1000;
+    const r = await envoyerCode("tok-nouveau");
+    refusLimite(r);
+    assert.strictEqual(r.body.error, "Patientez une minute avant de demander un nouveau code.");
+    assert.ok(r.body.reessayerDansSecondes <= 30);
+    assert.strictEqual(mailsEnvoyes.length, 1);
+    assert.strictEqual(codeEnregistre("uidNouveau"), premierCode);
+  });
+  await test("A1 : nouvelle demande après 61 s → 200", async () => {
+    await envoyerCode("tok-nouveau");
+    decalageHorloge += 61 * 1000;
+    assert.strictEqual((await envoyerCode("tok-nouveau")).statusCode, 200);
+    assert.strictEqual(mailsEnvoyes.length, 2);
+  });
+  await test("A1 : 6e demande dans l'heure → 429 avec un délai en minutes", async () => {
+    await envoisSuccessifs("tok-nouveau", 5, 2 * 60 * 1000);
+    const r = await envoyerCode("tok-nouveau");
+    refusLimite(r);
+    assert.ok(/Réessayez dans \d+ minutes\./.test(r.body.error), r.body.error);
+    assert.strictEqual(mailsEnvoyes.length, 5);
+  });
+  await test("A1 : 11e demande sur 24 h → 429 avec un délai en heures", async () => {
+    await envoisSuccessifs("tok-nouveau", 5, 2 * 60 * 1000);
+    decalageHorloge += 60 * 60 * 1000;
+    await envoisSuccessifs("tok-nouveau", 5, 2 * 60 * 1000);
+    decalageHorloge += 60 * 60 * 1000;
+    const r = await envoyerCode("tok-nouveau");
+    refusLimite(r);
+    assert.ok(/Réessayez dans \d+ heures?\./.test(r.body.error), r.body.error);
+  });
+  await test("A1 : limite par adresse, même avec un autre compte (majuscules comprises)", async () => {
+    await envoisSuccessifs("tok-nouveau", 5, 2 * 60 * 1000);
+    refusLimite(await envoyerCode("tok-nouveau-bis"));
+    assert.strictEqual(mailsEnvoyes.length, 5);
+  });
+  await test("A1 : limite par IP (30 par heure), d'autres IP passent encore", async () => {
+    const memeIp = "198.51.100.7";
+    for (let i = 0; i < 30; i++) {
+      TOKENS[`tok-ip-${i}`] = { uid: `uidIp${i}`, email: `ip${i}@club.fr`, email_verified: false };
+      assert.strictEqual((await envoyerCode(`tok-ip-${i}`, memeIp)).statusCode, 200, `envoi ${i + 1}`);
+    }
+    refusLimite(await envoyerCode("tok-autre", memeIp));
+    assert.strictEqual((await envoyerCode("tok-autre", "198.51.100.8")).statusCode, 200);
+  });
+  await test("A1 : IP lue dans la première valeur de x-forwarded-for", async () => {
+    firestoreDocs[`limitesEnvoiCode/ip_${require("crypto").createHash("sha256").update("192.0.2.44").digest("hex").slice(0, 40)}`] = {
+      envois: Array.from({ length: 30 }, (_, i) => Date.now() - i * 1000),
+    };
+    refusLimite(await call("sendVerificationCode", "tok-nouveau", {}, { "x-forwarded-for": "192.0.2.44, 10.0.0.1, 10.0.0.2" }));
+  });
+  await test("A1 : plafond global de 300 sur 24 h → 429", async () => {
+    firestoreDocs["limitesEnvoiCode/global"] = { envois: Array.from({ length: 300 }, () => Date.now() - 1000) };
+    refusLimite(await envoyerCode("tok-nouveau"));
+    assert.strictEqual(mailsEnvoyes.length, 0);
+  });
+  await test("A1 : 240e envoi global → avertissement dans les journaux, envoi fait", async () => {
+    firestoreDocs["limitesEnvoiCode/global"] = { envois: Array.from({ length: 239 }, () => Date.now() - 1000) };
+    const r = await envoyerCode("tok-nouveau");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    const avertissement = calls.find((c) => c.op === "warn");
+    assert.ok(avertissement && avertissement.a[0].startsWith("Plafond d'envoi des codes bientôt atteint"), JSON.stringify(avertissement));
+  });
+  await test("A1 : 239e envoi global → pas d'avertissement", async () => {
+    firestoreDocs["limitesEnvoiCode/global"] = { envois: Array.from({ length: 238 }, () => Date.now() - 1000) };
+    assert.strictEqual((await envoyerCode("tok-nouveau")).statusCode, 200);
+    assert.ok(!calls.some((c) => c.op === "warn"));
+  });
+  await test("A1 : envois de plus de 24 h ignorés", async () => {
+    firestoreDocs["limitesEnvoiCode/global"] = { envois: Array.from({ length: 300 }, () => Date.now() - 25 * 60 * 60 * 1000) };
+    assert.strictEqual((await envoyerCode("tok-nouveau")).statusCode, 200);
+    assert.strictEqual(firestoreDocs["limitesEnvoiCode/global"].envois.length, 1);
+  });
+  await test("A1 : compteurs sans adresse en clair et avec date d'expiration (TTL)", async () => {
+    await envoyerCode("tok-nouveau");
+    const cles = Object.keys(firestoreDocs).filter((k) => k.startsWith("limitesEnvoiCode/"));
+    assert.strictEqual(cles.length, 4, cles.join(", "));
+    assert.ok(cles.every((k) => !k.includes("@") && !k.includes("203.0.113.10")), cles.join(", "));
+    assert.ok(cles.every((k) => typeof firestoreDocs[k].expireAt.toMillis() === "number"));
+  });
+  await test("A1 : Firestore indisponible → 500, aucun e-mail", async () => {
+    echecTransaction = true;
+    const r = await envoyerCode("tok-nouveau");
+    assert.strictEqual(r.statusCode, 500);
+    assert.strictEqual(mailsEnvoyes.length, 0);
   });
 
   console.log(results.join("\n"));

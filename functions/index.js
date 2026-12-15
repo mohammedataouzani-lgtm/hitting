@@ -2427,9 +2427,95 @@ exports.getHistoriqueCombats = onRequest({
 });
 
 const nodemailer = require("nodemailer");
+const crypto = require("crypto");
 
 function generateCode() {
-  return String(Math.floor(100000 + Math.random() * 900000));
+  return String(crypto.randomInt(100000, 1000000));
+}
+
+// ----- Limites d'envoi des codes de vérification (n° 13) -----
+// Un document par clé dans limitesEnvoiCode/{cle} (collection fermée aux
+// clients par les règles) : { envois: [horodatages ms des 24 dernières h], expireAt }.
+// expireAt sert à la suppression automatique (TTL Firestore, à activer dans la console).
+const MINUTE_MS = 60 * 1000;
+const HEURE_MS = 60 * MINUTE_MS;
+const JOUR_MS = 24 * HEURE_MS;
+const LIMITES_ENVOI_CODE = {
+  compte: { delaiMinMs: MINUTE_MS, parHeure: 5, par24h: 10 },
+  email: { delaiMinMs: MINUTE_MS, parHeure: 5, par24h: 10 },
+  ip: { delaiMinMs: 0, parHeure: 30, par24h: 100 },
+  // Sous le quota Gmail (environ 500 e-mails par jour) pour protéger le compte d'envoi
+  global: { delaiMinMs: 0, parHeure: Infinity, par24h: 300 },
+};
+const SEUIL_ALERTE_ENVOIS_GLOBAL = 240; // 80 % du plafond global
+
+const empreinte = (valeur) => crypto.createHash("sha256").update(String(valeur)).digest("hex").slice(0, 40);
+
+// IP du client : première valeur de x-forwarded-for (proxy de Cloud Functions).
+// Elle peut être fournie par le client : la limite par IP n'est donc qu'une
+// protection d'appoint, les limites par compte, par adresse et globale restent.
+function ipClient(req) {
+  const premiere = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  return premiere || req.ip || "";
+}
+
+// Délai d'attente (ms) imposé par une clé, 0 si l'envoi est permis.
+function attenteLimite(envois, limite, maintenant) {
+  let attente = 0;
+  if (envois.length > 0) {
+    const ecoule = maintenant - Math.max(...envois);
+    if (ecoule < limite.delaiMinMs) attente = limite.delaiMinMs - ecoule;
+  }
+  const derniereHeure = envois.filter((t) => maintenant - t < HEURE_MS);
+  if (derniereHeure.length >= limite.parHeure) {
+    attente = Math.max(attente, HEURE_MS - (maintenant - Math.min(...derniereHeure)));
+  }
+  if (envois.length >= limite.par24h) {
+    attente = Math.max(attente, JOUR_MS - (maintenant - Math.min(...envois)));
+  }
+  return attente;
+}
+
+// Vérifie toutes les limites et, si l'envoi est permis, l'enregistre, dans une
+// seule transaction. Retourne { autorise: true, totalGlobal } ou
+// { autorise: false, attenteMs, cause }. Une erreur Firestore remonte.
+async function reserverEnvoiCode({ uid, email, ip }) {
+  const db = admin.firestore();
+  const maintenant = Date.now();
+  const cles = [
+    ["compte", `uid_${uid}`],
+    ["email", `email_${empreinte(email)}`],
+    ["global", "global"],
+  ];
+  if (ip) cles.push(["ip", `ip_${empreinte(ip)}`]);
+
+  return db.runTransaction(async (tx) => {
+    const refs = cles.map(([type, id]) => ({ type, ref: db.doc(`limitesEnvoiCode/${id}`) }));
+    const snaps = await Promise.all(refs.map((r) => tx.get(r.ref)));
+
+    let attenteMs = 0;
+    let cause = null;
+    const etats = refs.map((r, i) => {
+      const brut = snaps[i].exists ? snaps[i].get("envois") : null;
+      const envois = (Array.isArray(brut) ? brut : []).filter((t) => typeof t === "number" && maintenant - t < JOUR_MS);
+      const attente = attenteLimite(envois, LIMITES_ENVOI_CODE[r.type], maintenant);
+      if (attente > attenteMs) { attenteMs = attente; cause = r.type; }
+      return { ...r, envois };
+    });
+    if (attenteMs > 0) return { autorise: false, attenteMs, cause };
+
+    const expireAt = admin.firestore.Timestamp.fromMillis(maintenant + JOUR_MS);
+    for (const e of etats) tx.set(e.ref, { envois: [...e.envois, maintenant], expireAt });
+    return { autorise: true, totalGlobal: etats.find((e) => e.type === "global").envois.length + 1 };
+  });
+}
+
+function messageLimiteEnvoi(attenteMs) {
+  if (attenteMs <= MINUTE_MS) return "Patientez une minute avant de demander un nouveau code.";
+  const minutes = Math.ceil(attenteMs / MINUTE_MS);
+  if (minutes < 60) return `Vous avez demandé trop de codes. Réessayez dans ${minutes} minutes.`;
+  const heures = Math.ceil(minutes / 60);
+  return `Vous avez demandé trop de codes. Réessayez dans ${heures} heure${heures > 1 ? "s" : ""}.`;
 }
 
 function getTransporter() {
@@ -2462,6 +2548,32 @@ exports.sendVerificationCode = onRequest({
     const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
     const uid = decoded.uid;
     const email = decoded.email;
+    if (!email) return res.status(400).json({ success: false, error: "Aucun e-mail associé à ce compte" });
+
+    // Limites vérifiées avant tout envoi. Un envoi refusé ne remplace pas le
+    // code déjà envoyé : il reste utilisable (les apps 1.0.5 et 1.0.6 ne lisent
+    // pas cette réponse et affichent « Code envoyé » dans tous les cas).
+    const reservation = await reserverEnvoiCode({
+      uid,
+      email: String(email).trim().toLowerCase(),
+      ip: ipClient(req),
+    });
+    if (!reservation.autorise) {
+      logger.info(`Envoi de code refusé pour ${uid} (limite ${reservation.cause})`, {
+        event: "LIMITE_ENVOI_CODE", uid, cause: reservation.cause,
+      });
+      return res.status(429).json({
+        success: false,
+        code: "LIMITE_ENVOI_CODE",
+        error: messageLimiteEnvoi(reservation.attenteMs),
+        reessayerDansSecondes: Math.ceil(reservation.attenteMs / 1000),
+      });
+    }
+    if (reservation.totalGlobal >= SEUIL_ALERTE_ENVOIS_GLOBAL) {
+      logger.warn(`Plafond d'envoi des codes bientôt atteint : ${reservation.totalGlobal}/${LIMITES_ENVOI_CODE.global.par24h} sur 24 h`, {
+        event: "PLAFOND_ENVOI_CODES_PROCHE", total: reservation.totalGlobal, plafond: LIMITES_ENVOI_CODE.global.par24h,
+      });
+    }
 
     const code = generateCode();
     const expiresAt = admin.firestore.Timestamp.fromMillis(Date.now() + 10 * 60 * 1000);
