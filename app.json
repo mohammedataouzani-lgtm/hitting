@@ -2,7 +2,7 @@
   "expo": {
     "name": "Hitting",
     "slug": "hitting-app",
-    "version": "1.0.5",
+    "version": "1.0.6",
     "orientation": "portrait",
     "icon": "./assets/logo.png",
     "splash": {
@@ -57,7 +57,7 @@
       }
     },
     "runtimeVersion": {
-  "policy": "fingerprint"
+  "policy": "appVersion"
 },
     "updates": {
       "url": "https://u.expo.dev/4f1d9619-78d4-4d69-9620-f6c8e6d196a2"

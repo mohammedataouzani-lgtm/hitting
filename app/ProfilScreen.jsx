@@ -12,17 +12,21 @@ import {
   Dimensions,
   TextInput,
   Pressable,
+  Linking,
 } from 'react-native';
+import * as Clipboard from 'expo-clipboard';
 import { useAuth } from '../AuthContext';
 import { TAB_BAR_HEIGHT } from './components/BottomTabBar';
 import * as ImagePicker from 'expo-image-picker';
 import { doc, getDoc, getFirestore } from 'firebase/firestore';
-import { getCoachProfile, updateTelephone, updateCoachEmail, updateAvatar, deleteCoachAccount } from '../services/firebase';
+import { getCoachProfile, updateTelephone, updateAvatar, deleteCoachAccount } from '../services/firebase';
 import { useFocusEffect } from '@react-navigation/native';
 import { useNotifications } from '../NotificationContext';
 import { useCallback } from 'react';
 import * as Application from 'expo-application';
 import * as Updates from 'expo-updates';
+
+const EMAIL_CONTACT = 'hitting.contact@gmail.com';
 
 export default function ProfilScreen({ navigation }) {
   const { refreshNotifCount } = useNotifications();
@@ -37,7 +41,6 @@ export default function ProfilScreen({ navigation }) {
   const [loading, setLoading] = React.useState(true);
   const [showVersionDetails, setShowVersionDetails] = React.useState(false);
   const [editTelephone, setEditTelephone] = React.useState('');
-  const [editEmail, setEditEmail] = React.useState('');
   const { logout, user, loadingAuth } = useAuth();
   const updateId = Updates.updateId ?? 'Build natif (pas d\'update OTA)';
   const runtimeVersion = Updates.runtimeVersion ?? '—';
@@ -143,16 +146,49 @@ const channel = Updates.channel ?? '—';
     if (!result.success) Alert.alert('Erreur', 'Impossible de mettre à jour le téléphone');
   };
 
-  const handleSaveEmail = async () => {
-    Alert.prompt(
-      'Confirmation',
-      "Entrez votre mot de passe pour changer l'email",
-      async (password) => {
-        if (!password) return;
-        const result = await updateCoachEmail(password, editEmail);
-        if (!result.success) Alert.alert('Erreur', result.error);
-        else Alert.alert('Succès', 'Email mis à jour');
-      }
+  // Le changement d'adresse se fait par nous, sur demande par e-mail
+  // (changerEmailCoach reste fermé côté serveur).
+  const handleEcrireChangementEmail = async () => {
+    const nomClub = profile?.clubName || profile?.nomClub || '';
+    const corps = [
+      'Bonjour,',
+      '',
+      "Je souhaite changer l'adresse e-mail de mon compte Hitting.",
+      '',
+      `Adresse actuelle : ${user?.email || ''}`,
+      `Club : ${nomClub}`,
+      'Nouvelle adresse : ',
+    ].join('\n');
+    const url = `mailto:${EMAIL_CONTACT}?subject=${encodeURIComponent("Changement d'adresse e-mail")}&body=${encodeURIComponent(corps)}`;
+    try {
+      await Linking.openURL(url);
+    } catch (error) {
+      // Aucune application de messagerie disponible
+      Alert.alert(
+        'Aucune application de messagerie',
+        `Écrivez-nous à ${EMAIL_CONTACT} en indiquant votre adresse actuelle, votre club et la nouvelle adresse souhaitée.`,
+        [
+          { text: 'Fermer', style: 'cancel' },
+          {
+            text: "Copier l'adresse",
+            onPress: async () => {
+              await Clipboard.setStringAsync(EMAIL_CONTACT);
+              Alert.alert('Adresse copiée', `${EMAIL_CONTACT} a été copiée dans le presse-papiers.`);
+            },
+          },
+        ]
+      );
+    }
+  };
+
+  const handleChangerEmail = () => {
+    Alert.alert(
+      "Changer d'adresse e-mail",
+      "Pour changer l'adresse de votre compte, écrivez-nous : nous le faisons pour vous sous 48 h.",
+      [
+        { text: 'Annuler', style: 'cancel' },
+        { text: 'Nous écrire', onPress: handleEcrireChangementEmail },
+      ]
     );
   };
 
@@ -184,7 +220,6 @@ const channel = Updates.channel ?? '—';
 
         setProfile(merged);
         setEditTelephone(merged.telephone || '');
-        setEditEmail(user.email || '');
         if (merged.avatarUrl) setAvatar(merged.avatarUrl);
 
       } catch (error) {
@@ -234,17 +269,19 @@ const channel = Updates.channel ?? '—';
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>INFORMATIONS PERSONNELLES</Text>
 
-          <View style={styles.infoItem}>
+          <View style={[styles.infoItem, styles.emailItem]}>
             <Text style={styles.infoLabel}>E-mail</Text>
-            <TextInput
-              style={styles.infoValueInput}
-              value={editEmail}
-              onChangeText={setEditEmail}
-              onBlur={handleSaveEmail}
-              keyboardType="email-address"
-              autoCapitalize="none"
-            />
+            <Text style={styles.infoValue} numberOfLines={1}>{user?.email || '—'}</Text>
           </View>
+          <Pressable
+            onPress={handleChangerEmail}
+            style={({ pressed }) => [styles.emailChangeLink, pressed && { opacity: 0.5 }]}
+            accessibilityRole="button"
+            accessibilityLabel="Changer d'adresse e-mail"
+            accessibilityHint="Explique comment nous demander le changement d'adresse"
+          >
+            <Text style={styles.emailChangeLinkTxt}>Changer d'adresse e-mail</Text>
+          </Pressable>
 
           <View style={styles.infoItem}>
             <Text style={styles.infoLabel}>Téléphone</Text>
@@ -472,6 +509,16 @@ infoValue: {
     flex: 1,
     marginLeft: 8,
   },
+  emailItem: { borderBottomWidth: 0, paddingBottom: 0 },
+  // Zone tactile de 44 pt minimum (recommandation Apple)
+  emailChangeLink: {
+    minHeight: 44,
+    justifyContent: 'center',
+    alignItems: 'flex-end',
+    borderBottomWidth: 0.5,
+    borderBottomColor: '#F2F2F7',
+  },
+  emailChangeLinkTxt: { fontSize: 13, fontWeight: '600', color: '#007AFF' },
   chevron: { fontSize: 18, color: '#C7C7CC', fontWeight: '600' },
   logoutBtn: {
     backgroundColor: '#FF3B30',

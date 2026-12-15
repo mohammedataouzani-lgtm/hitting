@@ -6,9 +6,7 @@ import {
   getReactNativePersistence,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
-  signOut,
-  reauthenticateWithCredential,
-  EmailAuthProvider
+  signOut
 } from 'firebase/auth';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
@@ -137,34 +135,6 @@ export const getCoachProfile = async () => {
 export const updateTelephone = async (uid, telephone) => {
   try {
     await updateDoc(doc(db, 'coaches', uid), { telephone });
-    return { success: true };
-  } catch (error) {
-    return { success: false, error: error.message };
-  }
-};
-
-// Mise à jour de l'email (nécessite re-auth).
-// Le serveur change l'adresse dans Firebase Auth, Firestore et Airtable en une
-// fois. Changer l'e-mail Auth révoque les sessions : on se reconnecte ensuite
-// avec la nouvelle adresse et le mot de passe que le coach vient de saisir.
-export const updateCoachEmail = async (currentPassword, newEmail) => {
-  try {
-    const currentUser = auth.currentUser;
-    if (!currentUser) return { success: false, error: 'Non connecté' };
-    const credential = EmailAuthProvider.credential(currentUser.email, currentPassword);
-    await reauthenticateWithCredential(currentUser, credential);
-    const token = await currentUser.getIdToken(true);
-    const response = await fetch(
-      'https://europe-west9-hitting-23de9.cloudfunctions.net/changerEmailCoach',
-      {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ nouvelEmail: newEmail }),
-      }
-    );
-    const data = await response.json();
-    if (!response.ok || !data.success) return { success: false, error: data.error || `Erreur ${response.status}` };
-    if (data.reconnexionRequise) await signInWithEmailAndPassword(auth, data.email, currentPassword);
     return { success: true };
   } catch (error) {
     return { success: false, error: error.message };
