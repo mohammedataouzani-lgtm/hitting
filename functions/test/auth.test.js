@@ -53,6 +53,7 @@ let decalageHorloge = 0;
 Date.now = () => vraiNow() + decalageHorloge;
 const mailsEnvoyes = [];
 let echecSignature = false;
+let echecVersionFiche = false;
 function resetTables() {
   firestoreDocs = {};
   authUsers = {
@@ -66,6 +67,8 @@ function resetTables() {
   echecGetUser = false;
   echecTransaction = false;
   echecSignature = false;
+  echecVersionFiche = false;
+  cacheFicheCoach.vider();
   decalageHorloge = 0;
   mailsEnvoyes.length = 0;
   delete process.env.CHANGEMENT_EMAIL_OUVERT;
@@ -118,10 +121,11 @@ function fakeBase(tableName) {
   const rows = () => tables[tableName] || [];
   return {
     select: (opts = {}) => ({
-      all: async () => rows().filter((r) => matchFormula(r, opts.filterByFormula))
-        .slice(0, opts.maxRecords || 1e9).map((r) => ({ ...r, _rawJson: { createdTime: "2026-01-01" } })),
+      all: async () => { calls.push({ op: "select", table: tableName, opts }); return rows().filter((r) => matchFormula(r, opts.filterByFormula))
+        .slice(0, opts.maxRecords || 1e9).map((r) => ({ ...r, _rawJson: { createdTime: "2026-01-01" } })); },
     }),
     find: async (id) => {
+      calls.push({ op: "find", table: tableName, id });
       const r = rows().find((x) => x.id === id);
       if (!r) { const e = new Error("NOT_FOUND"); e.statusCode = 404; throw e; }
       return r;
@@ -177,7 +181,10 @@ const mocks = {
         const data = () => (p in firestoreDocs ? firestoreDocs[p] : DOC_PIEGE);
         return {
           path: p,
-          get: async () => { const d = data(); return { exists: !!d, data: () => d, get: (k) => (d ? d[k] : undefined) }; },
+          get: async () => {
+            calls.push({ op: "fs.get", p });
+            if (echecVersionFiche && p.startsWith("versionsFicheCoach/")) throw new Error("Firestore indisponible");
+            const d = data(); return { exists: !!d, data: () => d, get: (k) => (d ? d[k] : undefined) }; },
           update: async (v) => { calls.push({ op: "fs.update", p, v }); },
           set: async (v) => { calls.push({ op: "fs.set", p, v }); firestoreDocs[p] = v; },
           delete: async () => calls.push({ op: "fs.delete", p }),
@@ -230,15 +237,16 @@ Module._load = function (request, ...rest) { return mocks[request] || origLoad.c
 // Les handlers journalisent beaucoup : on coupe console.log pendant les appels.
 const consoleLog = console.log;
 const fns = require(path.join(__dirname, "..", "index.js"));
+const cacheFicheCoach = require(path.join(__dirname, "..", "cacheFicheCoach.js"));
 
-async function call(fn, token, body = {}, entetes = {}) {
+async function call(fn, token, body = {}, entetes = {}, query = {}) {
   const res = {
     statusCode: 200, body: null, set() {},
     status(c) { this.statusCode = c; return this; },
     json(b) { this.body = b; return this; },
     send(b) { this.body = b; return this; },
   };
-  const req = { method: "POST", headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...entetes }, body, query: {} };
+  const req = { method: "POST", headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...entetes }, body, query };
   calls.length = 0;
   console.log = () => {};
   try { await fns[fn](req, res); } finally { console.log = consoleLog; }
@@ -857,6 +865,139 @@ async function test(name, f) {
     assert.strictEqual(r.statusCode, 500);
     assert.ok(!calls.some((c) => c.op === "update"));
     assert.strictEqual(echecsPhoto()[0].a[1].fonction, "resoumettreBoxeur");
+  });
+
+  // ===== A4 : authentifierCoach dans les 10 fonctions (n° 12) =====
+  // Pour chaque fonction : paramètres minimaux d'un appel valide pour Alice.
+  const APPELS_A4 = {
+    getEvenements: { body: {}, query: {} },
+    getMatchsPossibles: { body: {}, query: { boxeurId: BOX_ALICE } },
+    getDemandesMatch: { body: {}, query: {} },
+    getNotifications: { body: {}, query: {} },
+    getCombatsATraiter: { body: {}, query: {} },
+    getDashboardStats: { body: {}, query: {} },
+    getHistoriqueCombats: { body: {}, query: {} },
+    checkConflitBoxeur: { body: {}, query: { nom: "Dupont", prenom: "Jean Pierre", date: "2027-01-10" } },
+    getCoachProfile: { body: {}, query: {} },
+    resoumettreBoxeur: { body: { boxeurId: ATTENTE_ALICE, nom: "X" }, query: {} },
+  };
+  const appelA4 = (fn, token) => call(fn, token, APPELS_A4[fn].body, {}, APPELS_A4[fn].query);
+  const lectureIdentiteFirestore = () => calls.some((c) => c.op === "fs.get" && c.p.startsWith("coaches/"));
+
+  await test("A4 : les 10 fonctions répondent pour le coach du jeton, sans lire son identité dans Firestore", async () => {
+    // Pas de coaches/uidAlice : le document piégé (e-mail et fiche de Bob) serait servi
+    tables["Boxeurs en attente"][0].fields["Statut de validation"] = "Refusé";
+    for (const fn of Object.keys(APPELS_A4)) {
+      const r = await appelA4(fn, "tok-alice");
+      assert.strictEqual(r.statusCode, 200, `${fn}: ${r.statusCode} ${JSON.stringify(r.body).slice(0, 200)}`);
+      if (fn !== "getNotifications") assert.ok(!lectureIdentiteFirestore(), `${fn} lit encore coaches/{uid}`);
+    }
+  });
+  await test("A4 : sans fiche Coach → 403 sur les 10 fonctions, aucune table de données lue", async () => {
+    for (const fn of Object.keys(APPELS_A4)) {
+      const r = await appelA4(fn, "tok-orphan");
+      assert.strictEqual(r.statusCode, 403, `${fn}: ${r.statusCode} ${JSON.stringify(r.body)}`);
+      const lues = calls.filter((c) => (c.op === "select" || c.op === "find") && c.table !== "Coach").map((c) => c.table);
+      assert.deepStrictEqual(lues, [], `${fn} a lu ${lues.join(", ")}`);
+    }
+  });
+  await test("A4 : e-mail non vérifié → 403 EMAIL_NON_VERIFIE sur les 10 fonctions", async () => {
+    for (const fn of Object.keys(APPELS_A4)) refusNonVerifie(await appelA4(fn, "tok-carole"));
+  });
+  await test("A4 : getDemandesMatch → demandes du coach du jeton, pas celles de l'e-mail piégé", async () => {
+    const r = await appelA4("getDemandesMatch", "tok-alice");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    const ids = JSON.stringify(r.body);
+    assert.ok(ids.includes(DEMANDE), ids.slice(0, 300));
+  });
+  await test("A4 : e-mail divergent → coach retrouvé par son uid (getDemandesMatch)", async () => {
+    firestoreDocs["coaches/uidAlice"] = { airtableRecordId: COACH_ALICE };
+    const r = await appelA4("getDemandesMatch", "tok-alice-nouvelle");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.ok(JSON.stringify(r.body).includes(DEMANDE));
+  });
+  await test("A4 : getCoachProfile → profil tiré de la fiche du jeton, un seul appel Airtable", async () => {
+    Object.assign(tables.Coach[0].fields, { Nom: "Martin", "Prénom": "Alice", "Téléphone": "0600000000", "Numéro d'affiliation": "A123", "Nom du club (from Club 2)": ["Club Alice"] });
+    const r = await appelA4("getCoachProfile", "tok-alice");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.deepStrictEqual(r.body.profile, { nom: "Martin", prenom: "Alice", telephone: "0600000000", nomClub: "Club Alice", adresse: "", affiliation: "A123" });
+    assert.strictEqual(calls.filter((c) => c.op === "select" || c.op === "find").length, 1);
+  });
+  await test("A4 : resoumettreBoxeur → fiche du jeton, airtableRecordId piégé (Bob) ignoré", async () => {
+    tables["Boxeurs en attente"][0].fields["Statut de validation"] = "Refusé";
+    const r = await appelA4("resoumettreBoxeur", "tok-alice");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.ok(calls.some((c) => c.op === "update" && c.id === ATTENTE_ALICE));
+  });
+  await test("A4 : getNotifications lit toujours notificationsLastSeenAt dans Firestore", async () => {
+    firestoreDocs["coaches/uidAlice"] = { notificationsLastSeenAt: { toDate: () => new Date("2026-12-01T00:00:00Z") } };
+    const r = await appelA4("getNotifications", "tok-alice");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.ok(calls.some((c) => c.op === "fs.get" && c.p === "coaches/uidAlice"));
+  });
+
+  // --- Cache de la fiche Coach (60 s) ---
+  const lecturesCoach = () => calls.filter((c) => (c.op === "select" || c.op === "find") && c.table === "Coach").length;
+  await test("cache : deuxième appel dans les 60 s → fiche Coach non relue dans Airtable", async () => {
+    await call("getBoxeurs", "tok-alice");
+    assert.strictEqual(lecturesCoach(), 1);
+    decalageHorloge += 30 * 1000;
+    const r = await call("getBoxeurs", "tok-alice");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.strictEqual(lecturesCoach(), 0);
+    assert.deepStrictEqual(idsRenvoyes(r), [BOX_ALICE, ATTENTE_ALICE].sort());
+  });
+  await test("cache : partagé entre fonctions de la même instance (getDashboardStats puis getDemandesMatch)", async () => {
+    await call("getDashboardStats", "tok-alice");
+    await call("getDemandesMatch", "tok-alice");
+    assert.strictEqual(lecturesCoach(), 0);
+  });
+  await test("cache : après 60 s → fiche relue", async () => {
+    await call("getBoxeurs", "tok-alice");
+    decalageHorloge += 61 * 1000;
+    await call("getBoxeurs", "tok-alice");
+    assert.strictEqual(lecturesCoach(), 1);
+  });
+  await test("cache : jamais pour une fiche introuvable", async () => {
+    await call("getBoxeurs", "tok-orphan");
+    await call("getBoxeurs", "tok-orphan");
+    assert.ok(lecturesCoach() >= 1, "la fiche doit être recherchée à chaque appel");
+  });
+  await test("cache : invalidé quand la version change (modification depuis une autre instance)", async () => {
+    await call("getBoxeurs", "tok-alice");
+    firestoreDocs["versionsFicheCoach/uidAlice"] = { version: "autre-instance" };
+    await call("getBoxeurs", "tok-alice");
+    assert.strictEqual(lecturesCoach(), 1);
+  });
+  await test("cache : changerEmailCoach invalide (même adresse, fiche Airtable resynchronisée)", async () => {
+    process.env.CHANGEMENT_EMAIL_OUVERT = "1";
+    firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr", airtableRecordId: COACH_ALICE };
+    await call("getBoxeurs", "tok-alice-recent");
+    const r = await call("changerEmailCoach", "tok-alice-recent", { nouvelEmail: "alice@club.fr" });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.ok(calls.some((c) => c.op === "fs.set" && c.p === "versionsFicheCoach/uidAlice"));
+    await call("getBoxeurs", "tok-alice-recent");
+    assert.strictEqual(lecturesCoach(), 1, "la fiche doit être relue après la modification");
+  });
+  await test("cache : deleteCoachAccount invalide", async () => {
+    await call("getBoxeurs", "tok-alice");
+    await call("deleteCoachAccount", "tok-alice");
+    assert.ok(calls.some((c) => c.op === "fs.set" && c.p === "versionsFicheCoach/uidAlice"));
+    await call("getBoxeurs", "tok-alice");
+    assert.strictEqual(lecturesCoach(), 1);
+  });
+  await test("cache : e-mail du jeton différent → fiche relue", async () => {
+    firestoreDocs["coaches/uidAlice"] = { airtableRecordId: COACH_ALICE };
+    await call("getBoxeurs", "tok-alice");
+    await call("getBoxeurs", "tok-alice-nouvelle");
+    assert.ok(lecturesCoach() >= 1);
+  });
+  await test("cache : version illisible dans Firestore → cache ignoré, la requête aboutit", async () => {
+    await call("getBoxeurs", "tok-alice");
+    echecVersionFiche = true;
+    const r = await call("getBoxeurs", "tok-alice");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.strictEqual(lecturesCoach(), 1);
   });
 
   console.log(results.join("\n"));

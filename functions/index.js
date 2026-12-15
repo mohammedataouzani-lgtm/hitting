@@ -8,7 +8,9 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { logger } = require("firebase-functions");
 
 const admin = require("firebase-admin");
+const cacheFicheCoach = require("./cacheFicheCoach");
 const axios = require("axios");
+const crypto = require("crypto");
 const Airtable = require("airtable");
 
 admin.initializeApp();
@@ -176,6 +178,32 @@ const refuserEmailNonVerifie = (res) => res.status(403).json({
   error: "Votre adresse e-mail n'a pas été vérifiée.",
 });
 
+// Version courante de la fiche Coach d'un uid (versionsFicheCoach/{uid}), pour
+// le cache de authentifierCoach. null si la lecture échoue : le cache est alors
+// ignoré (ni lu ni écrit), la fiche est relue dans Airtable.
+async function lireVersionFicheCoach(uid) {
+  try {
+    const snap = await admin.firestore().doc(`versionsFicheCoach/${uid}`).get();
+    const version = snap.exists ? snap.get("version") : null;
+    return typeof version === "string" ? version : "initiale";
+  } catch (err) {
+    console.error("⚠️ lireVersionFicheCoach: lecture impossible, cache ignoré:", err.message);
+    return null;
+  }
+}
+
+// À appeler par toute fonction qui modifie (ou supprime) la fiche Coach d'un uid :
+// invalide le cache dans toutes les instances. Un échec est journalisé sans faire
+// échouer l'appelant (au pire, l'ancienne fiche reste utilisée 60 s au plus).
+async function invaliderFicheCoach(uid) {
+  cacheFicheCoach.supprimer(uid);
+  try {
+    await admin.firestore().doc(`versionsFicheCoach/${uid}`).set({ version: crypto.randomUUID() });
+  } catch (err) {
+    logger.error("❌ invaliderFicheCoach: version non mise à jour", { event: "CACHE_COACH_INVALIDATION_ECHEC", uid, erreur: err.message });
+  }
+}
+
 // Vérifie le jeton et retrouve la fiche Coach Airtable correspondant à son e-mail,
 // ou à défaut à son uid (voir retrouverCoachParUid).
 // En cas d'échec, envoie la réponse (401 / 403 / 500) et retourne null :
@@ -226,6 +254,13 @@ async function authentifierCoach(req, res, base, { ficheObligatoire = true, emai
     return { uid, email, authTime: decoded.auth_time || 0, coach: null, emailVerifie: false };
   }
 
+  // Cache court de la fiche (voir cacheFicheCoach.js)
+  const versionFiche = await lireVersionFicheCoach(uid);
+  const enCache = versionFiche === null ? null : cacheFicheCoach.lire(uid, email, versionFiche);
+  if (enCache) {
+    return { uid, email: enCache.emailCoach, authTime: decoded.auth_time || 0, coach: enCache.coach, emailVerifie: true };
+  }
+
   let records;
   try {
     records = await base("Coach").select({
@@ -263,6 +298,10 @@ async function authentifierCoach(req, res, base, { ficheObligatoire = true, emai
     }
     const emailFiche = coach ? String((coach.fields || {}).Email || "").trim().toLowerCase() : "";
     if (emailFiche) emailCoach = emailFiche;
+  }
+
+  if (coach && versionFiche !== null) {
+    cacheFicheCoach.ecrire(uid, email, versionFiche, emailCoach, { id: coach.id, fields: coach.fields || {} });
   }
 
   if (!coach && ficheObligatoire) {
@@ -446,6 +485,7 @@ exports.syncCoachToAirtableV2 = onDocumentCreated({
       airtableSyncStatus: 'ok',
       airtableSyncError: admin.firestore.FieldValue.delete(),
     });
+    await invaliderFicheCoach(coachId);
   } catch (error) {
     const details = error.response ? JSON.stringify(error.response.data) : error.message;
     // Log structuré, filtrable dans Cloud Logging (jsonPayload.event="AIRTABLE_SYNC_FAILED")
@@ -532,18 +572,10 @@ exports.getCoachProfile = onRequest({
   try {
     const authHeader = req.headers['authorization'] || req.headers['Authorization'] || '';
     if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ success: false, error: 'Token manquant' });
-    const token = authHeader.split('Bearer ')[1].trim();
-    const decoded = await admin.auth().verifyIdToken(token);
-    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
-    const uid = decoded.uid;
-    const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
-    if (!coachDoc.exists) return res.status(404).json({ success: false, error: 'Coach non trouvé dans Firestore' });
-    const airtableRecordId = coachDoc.data().airtableRecordId;
-    if (!airtableRecordId) return res.status(404).json({ success: false, error: 'airtableRecordId manquant' });
-    const apiKey = process.env.AIRTABLE_SECRET_KEY;
-    const baseId = process.env.AIRTABLE_BASE_ID_SECURE;
-    const response = await axios.get(`https://api.airtable.com/v0/${baseId}/Coach/${airtableRecordId}`, { headers: { Authorization: `Bearer ${apiKey}` }, timeout: 10000 });
-    const f = response.data.fields || {};
+    // Identité et fiche : authentifierCoach (la fiche est déjà lue, pas de 2e appel Airtable)
+    const auth = await authentifierCoach(req, res, creerBaseAirtable());
+    if (!auth) return;
+    const f = auth.coach.fields || {};
     const profile = { nom: f['Nom'] || '', prenom: f['Prénom'] || '', telephone: f['Téléphone'] || '', nomClub: f['Nom du club (from Club 2)'] ? f['Nom du club (from Club 2)'][0] : '', adresse: f['Adresse (from Club 2)'] ? f['Adresse (from Club 2)'][0] : '', affiliation: f['Numéro d\'affiliation'] || '' };
     return res.status(200).json({ success: true, profile });
   } catch (error) {
@@ -587,6 +619,8 @@ exports.deleteCoachAccount = onRequest({
         await base("Coach").destroy(airtableCoachId);
       } catch (airtableError) { console.error('❌ Erreur suppression Airtable:', airtableError.message); }
     }
+    // Fiche supprimée (ou en partie) : plus de cache pour ce compte, dans aucune instance
+    await invaliderFicheCoach(uid);
     await admin.firestore().doc(`coaches/${uid}`).delete();
     await admin.auth().deleteUser(uid);
     return res.status(200).json({ success: true });
@@ -743,6 +777,8 @@ exports.changerEmailCoach = onRequest({
       return res.status(502).json({ success: false, error: "Le changement d'e-mail n'a pas pu être enregistré. Réessayez." });
     }
 
+    // Fiche Coach modifiée (Email) : cache invalidé dans toutes les instances
+    await invaliderFicheCoach(uid);
     logger.info(`✅ E-mail du coach ${uid} changé`, { event: "COACH_EMAIL_CHANGE", uid, ancienEmail, nouvelEmail });
     return res.status(200).json({ success: true, email: nouvelEmail, reconnexionRequise: authAChanger });
   } catch (error) {
@@ -931,16 +967,14 @@ exports.resoumettreBoxeur = onRequest({
   const authorizationHeader = req.headers.authorization;
   if (!authorizationHeader || !authorizationHeader.startsWith("Bearer ")) return res.status(401).json({ error: "Non autorisé" });
   try {
-    const decodedToken = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
-    if (!(await emailEstVerifie(decodedToken))) return refuserEmailNonVerifie(res);
-    const firebaseUID = decodedToken.uid;
+    // Identité : jeton + fiche Coach Airtable (authentifierCoach), plus coaches/{uid}.
+    const auth = await authentifierCoach(req, res, creerBaseAirtable());
+    if (!auth) return;
+    const firebaseUID = auth.uid;
     const { boxeurId, nom, prenom, dateNaissance, sexe, categoriePoids, poids, niveau, numeroLicence, photoLicenceBase64, photoBoxeurBase64, victoires, defaites, nuls, ko } = req.body || {};
     if (!boxeurId || typeof boxeurId !== "string") return res.status(400).json({ error: "boxeurId manquant" });
 
-    // Coach connecté → son identifiant Airtable
-    const coachDoc = await admin.firestore().doc(`coaches/${firebaseUID}`).get();
-    const airtableCoachId = coachDoc.exists ? coachDoc.data()?.airtableRecordId : null;
-    if (!airtableCoachId) return res.status(403).json({ error: "Coach introuvable" });
+    const airtableCoachId = auth.coach.id;
 
     const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 }).base(process.env.AIRTABLE_BASE_ID_SECURE);
 
@@ -1110,14 +1144,11 @@ exports.getEvenements = onRequest({
   }
 
   try {
-    const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
-    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
-    const uid = decoded.uid;
-
-    // ✅ Récupère l'email du coach pour filtrer ses combats
-    const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
-    if (!coachDoc.exists) return res.status(404).json({ success: false, error: "Coach introuvable" });
-    const coachEmail = coachDoc.data().email;
+    // Identité : jeton + fiche Coach Airtable (authentifierCoach), plus coaches/{uid}.
+    const auth = await authentifierCoach(req, res, creerBaseAirtable());
+    if (!auth) return;
+    const uid = auth.uid;
+    const coachEmail = auth.email;
 
     const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
       .base(process.env.AIRTABLE_BASE_ID_SECURE);
@@ -1297,13 +1328,11 @@ exports.getMatchsPossibles = onRequest({
   }
 
   try {
-    const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
-    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
-    const uid = decoded.uid;
-
-    const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
-    if (!coachDoc.exists) return res.status(404).json({ success: false, error: "Coach introuvable" });
-    const coachEmail = coachDoc.data().email;
+    // Identité : jeton + fiche Coach Airtable (authentifierCoach), plus coaches/{uid}.
+    const auth = await authentifierCoach(req, res, creerBaseAirtable());
+    if (!auth) return;
+    const uid = auth.uid;
+    const coachEmail = auth.email;
 
     const boxeurId = req.query.boxeurId;
    const dateSouhaitee = req.query.dateSouhaitee || null;
@@ -1657,13 +1686,11 @@ exports.getDemandesMatch = onRequest({
   }
 
   try {
-    const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
-    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
-    const uid = decoded.uid;
-
-    const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
-    if (!coachDoc.exists) return res.status(404).json({ success: false, error: "Coach introuvable" });
-    const coachEmail = coachDoc.data().email;
+    // Identité : jeton + fiche Coach Airtable (authentifierCoach), plus coaches/{uid}.
+    const auth = await authentifierCoach(req, res, creerBaseAirtable());
+    if (!auth) return;
+    const uid = auth.uid;
+    const coachEmail = auth.email;
 
     const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
       .base(process.env.AIRTABLE_BASE_ID_SECURE);
@@ -1814,15 +1841,15 @@ exports.getNotifications = onRequest({
   }
 
   try {
-    const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
-    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
-    const uid = decoded.uid;
-
+    // Identité : jeton + fiche Coach Airtable (authentifierCoach), plus coaches/{uid}.
+    const auth = await authentifierCoach(req, res, creerBaseAirtable());
+    if (!auth) return;
+    const uid = auth.uid;
+    // Données de suivi, pas l'identité : dernière consultation des notifications
     const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
-    if (!coachDoc.exists) return res.status(404).json({ success: false, error: "Coach introuvable" });
-    const coachData = coachDoc.data();
-    const coachEmail = coachData.email;
-    const airtableCoachId = coachData.airtableRecordId;
+    const coachData = coachDoc.exists ? (coachDoc.data() || {}) : {};
+    const coachEmail = auth.email;
+    const airtableCoachId = auth.coach.id;
 
     // ✅ Timestamp de dernière consultation (peut être null si jamais vu)
     const notificationsLastSeenAt = coachData.notificationsLastSeenAt
@@ -1971,13 +1998,11 @@ exports.getCombatsATraiter = onRequest({
   }
 
   try {
-    const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
-    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
-    const uid = decoded.uid;
-
-    const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
-    if (!coachDoc.exists) return res.status(404).json({ success: false, error: "Coach introuvable" });
-    const coachEmail = coachDoc.data().email;
+    // Identité : jeton + fiche Coach Airtable (authentifierCoach), plus coaches/{uid}.
+    const auth = await authentifierCoach(req, res, creerBaseAirtable());
+    if (!auth) return;
+    const uid = auth.uid;
+    const coachEmail = auth.email;
 
     const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
       .base(process.env.AIRTABLE_BASE_ID_SECURE);
@@ -2246,15 +2271,12 @@ exports.getDashboardStats = onRequest({
   }
 
   try {
-    const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
-    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
-    const uid = decoded.uid;
-
-    const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
-    if (!coachDoc.exists) return res.status(404).json({ success: false, error: "Coach introuvable" });
-    const coachData = coachDoc.data();
-    const coachEmail = coachData.email;
-    const airtableCoachId = coachData.airtableRecordId;
+    // Identité : jeton + fiche Coach Airtable (authentifierCoach), plus coaches/{uid}.
+    const auth = await authentifierCoach(req, res, creerBaseAirtable());
+    if (!auth) return;
+    const uid = auth.uid;
+    const coachEmail = auth.email;
+    const airtableCoachId = auth.coach.id;
 
     const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
       .base(process.env.AIRTABLE_BASE_ID_SECURE);
@@ -2379,15 +2401,12 @@ exports.getHistoriqueCombats = onRequest({
   }
 
   try {
-    const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
-    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
-    const uid = decoded.uid;
-
-    const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
-    if (!coachDoc.exists) return res.status(404).json({ success: false, error: "Coach introuvable" });
-    const coachData = coachDoc.data();
-    const coachEmail = coachData.email;
-    const airtableCoachId = coachData.airtableRecordId;
+    // Identité : jeton + fiche Coach Airtable (authentifierCoach), plus coaches/{uid}.
+    const auth = await authentifierCoach(req, res, creerBaseAirtable());
+    if (!auth) return;
+    const uid = auth.uid;
+    const coachEmail = auth.email;
+    const airtableCoachId = auth.coach.id;
 
     const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
       .base(process.env.AIRTABLE_BASE_ID_SECURE);
@@ -2451,7 +2470,6 @@ exports.getHistoriqueCombats = onRequest({
 });
 
 const nodemailer = require("nodemailer");
-const crypto = require("crypto");
 
 function generateCode() {
   return String(crypto.randomInt(100000, 1000000));
@@ -2740,13 +2758,11 @@ exports.checkConflitBoxeur = onRequest({
   }
 
   try {
-    const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
-    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
-    const uid = decoded.uid;
-
-    const coachDoc = await admin.firestore().doc(`coaches/${uid}`).get();
-    if (!coachDoc.exists) return res.status(404).json({ success: false, error: "Coach introuvable" });
-    const coachEmail = coachDoc.data().email;
+    // Identité : jeton + fiche Coach Airtable (authentifierCoach), plus coaches/{uid}.
+    const auth = await authentifierCoach(req, res, creerBaseAirtable());
+    if (!auth) return;
+    const uid = auth.uid;
+    const coachEmail = auth.email;
 
     const { nom, prenom, date } = req.query;
     if (!nom || !prenom || !date) {
