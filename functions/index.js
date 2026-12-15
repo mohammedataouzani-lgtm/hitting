@@ -82,11 +82,10 @@ async function getClubIdsPrisFirestore() {
 
 // ===== Identité du coach côté serveur =====
 // L'identité vient du jeton Firebase vérifié : son e-mail (decoded.email),
-// et à défaut son uid. Jamais du corps de la requête.
-// Dans coaches/{uid}, seul airtableRecordId sert, et seulement en repli :
-// les règles Firestore (firestore.rules) interdisent à l'app de le modifier,
-// et comme il a pu l'être avant ces règles, la fiche visée doit en plus porter
-// le Firebase UID du jeton.
+// et à défaut son uid (champ « Firebase UID » de la fiche Coach, écrit par le
+// serveur seul). Jamais du corps de la requête. coaches/{uid}.airtableRecordId
+// ne sert pas à reconnaître le coach : il est seulement comparé, pour
+// avertissement, à la fiche trouvée par l'uid (signalerAirtableRecordIdDivergent).
 
 const RECORD_ID_REGEX = /^rec[A-Za-z0-9]{14}$/;
 const estIdAirtable = (id) => typeof id === "string" && RECORD_ID_REGEX.test(id);
@@ -159,39 +158,65 @@ async function enregistrerPhotoPrivee(image, dossier, uid, fonction) {
   }
 }
 
+// ----- Journaux sans donnée personnelle -----
+// Jamais d'e-mail ni de téléphone en clair : l'uid est réduit à ses 6 premiers
+// caractères, une adresse à son seul domaine.
+const uidCourt = (uid) => String(uid || "").slice(0, 6);
+const domaineEmail = (email) => {
+  const e = String(email || "").trim().toLowerCase();
+  const i = e.lastIndexOf("@");
+  return i >= 0 ? e.slice(i + 1) : "";
+};
+
 // Repli quand l'e-mail du jeton ne désigne aucune fiche Coach (adresse changée
-// dans Firebase Auth mais pas dans Airtable) : fiche coaches/{uid}.airtableRecordId,
-// acceptée seulement si elle porte le Firebase UID du jeton.
-// Retourne la fiche Airtable, ou null. Une erreur Firestore / Airtable remonte.
+// dans Firebase Auth mais pas dans Airtable) : fiche qui porte le Firebase UID
+// du jeton (champ écrit par le serveur seul, rempli sur toutes les fiches).
+// coaches/{uid}.airtableRecordId ne sert plus à la trouver : il pouvait désigner
+// une fiche supprimée, à laquelle Airtable répond 403 (et non 404), d'où une
+// erreur 500 au lieu de « aucune fiche » (15/12/2026).
+// Retourne la fiche Airtable (tous ses champs), ou null : aucune fiche, ou
+// plusieurs fiches pour cet uid (on refuse plutôt que de deviner, comme pour
+// l'e-mail). Une erreur Airtable remonte.
 async function retrouverCoachParUid(base, uid, emailJeton) {
-  const snap = await admin.firestore().doc(`coaches/${uid}`).get();
-  const airtableRecordId = snap.exists ? snap.get("airtableRecordId") : null;
-  if (!estIdAirtable(airtableRecordId)) return null;
-
-  let fiche;
-  try {
-    fiche = await base("Coach").find(airtableRecordId);
-  } catch (err) {
-    if (err.statusCode === 404) return null;
-    throw err;
-  }
-
-  const fields = fiche.fields || {};
-  if (fields["Firebase UID"] !== uid) {
-    logger.error(`❌ Repli par uid refusé : la fiche ${airtableRecordId} ne porte pas le Firebase UID ${uid}`, {
-      event: "COACH_REPLI_UID_REFUSE", uid, emailJeton, airtableRecordId,
-      firebaseUidFiche: fields["Firebase UID"] || "",
+  const lues = await telephoneCoach.lireFichesCoachParUid(base, uid, { champs: null });
+  // Contrôle exact : la formule Airtable ne sert que de préfiltre
+  const fiches = lues.filter((r) => (r.fields || {})["Firebase UID"] === uid);
+  if (fiches.length === 0) return null;
+  if (fiches.length > 1) {
+    logger.error(`❌ ${fiches.length} fiches Coach pour le Firebase UID ${uidCourt(uid)}…`, {
+      event: "COACH_FICHES_MULTIPLES", critere: "uid", uid: uidCourt(uid), ids: fiches.map((r) => r.id),
     });
     return null;
   }
+  const fiche = fiches[0];
+  await signalerAirtableRecordIdDivergent(uid, fiche.id);
 
   // Incohérence à corriger : l'e-mail Airtable doit redevenir celui du jeton
   // (changerEmailCoach le fait, ou une correction à la main dans Airtable).
-  logger.error(`⚠️ Coach ${uid} reconnu par son uid : e-mail du jeton ${emailJeton}, e-mail Airtable ${fields.Email || "(vide)"}`, {
-    event: "COACH_EMAIL_DIVERGENT", uid, emailJeton,
-    emailAirtable: String(fields.Email || ""), airtableRecordId,
+  logger.error(`⚠️ Coach ${uidCourt(uid)}… reconnu par son uid : e-mail du jeton différent de celui de la fiche`, {
+    event: "COACH_EMAIL_DIVERGENT", uid: uidCourt(uid), airtableRecordId: fiche.id,
+    domaineJeton: domaineEmail(emailJeton), domaineAirtable: domaineEmail((fiche.fields || {}).Email),
   });
   return fiche;
+}
+
+// coaches/{uid}.airtableRecordId devrait désigner la fiche trouvée par l'uid.
+// Sinon : simple avertissement, Firestore n'est pas modifié. Une erreur de
+// lecture est journalisée sans faire échouer l'authentification.
+async function signalerAirtableRecordIdDivergent(uid, ficheId) {
+  try {
+    const snap = await admin.firestore().doc(`coaches/${uid}`).get();
+    const enregistre = snap.exists ? snap.get("airtableRecordId") : null;
+    if (enregistre === ficheId) return;
+    logger.warn(`⚠️ coaches/${uidCourt(uid)}… : airtableRecordId différent de la fiche Coach trouvée par l'uid`, {
+      event: "COACH_AIRTABLE_ID_DIVERGENT", uid: uidCourt(uid), ficheId,
+      etat: !snap.exists ? "DOCUMENT_ABSENT" : (enregistre ? "AUTRE_FICHE" : "ID_ABSENT"),
+    });
+  } catch (err) {
+    logger.warn("⚠️ coaches/{uid} illisible : airtableRecordId non comparé", {
+      event: "COACH_AIRTABLE_ID_NON_COMPARE", uid: uidCourt(uid), erreur: err.message,
+    });
+  }
 }
 
 // L'e-mail du jeton a-t-il été vérifié ? Le jeton fige email_verified au moment
@@ -323,8 +348,8 @@ async function authentifierCoach(req, res, base, { ficheObligatoire = true, emai
   } else if (records.length > 1) {
     coach = records.find((r) => (r.fields || {})["Firebase UID"] === uid) || null;
     if (!coach) {
-      logger.error(`❌ ${records.length} fiches Coach pour ${email}, aucune avec le Firebase UID ${uid}`, {
-        event: "COACH_FICHES_MULTIPLES", uid, email, ids: records.map((r) => r.id),
+      logger.error(`❌ ${records.length} fiches Coach pour une adresse @${domaineEmail(email)}, aucune avec le Firebase UID ${uidCourt(uid)}…`, {
+        event: "COACH_FICHES_MULTIPLES", critere: "email", uid: uidCourt(uid), domaine: domaineEmail(email), ids: records.map((r) => r.id),
       });
     }
   }
@@ -347,7 +372,13 @@ async function authentifierCoach(req, res, base, { ficheObligatoire = true, emai
   }
 
   if (!coach && ficheObligatoire) {
-    res.status(403).json({ success: false, error: "Aucune fiche coach ne correspond à ce compte" });
+    // Statut 403 inchangé (apps 1.0.5 / 1.0.6) ; le code permet à une version
+    // future de renvoyer le coach vers la fin de son inscription.
+    res.status(403).json({
+      success: false,
+      code: "FICHE_COACH_ABSENTE",
+      error: "Votre inscription n'est pas terminée. Contactez-nous pour la finaliser.",
+    });
     return null;
   }
 
@@ -532,12 +563,18 @@ exports.syncCoachToAirtableV2 = onDocumentCreated({
     const details = error.response ? JSON.stringify(error.response.data) : error.message;
     // Log structuré, filtrable dans Cloud Logging (jsonPayload.event="AIRTABLE_SYNC_FAILED")
     // pour y brancher une alerte basée sur les logs.
-    logger.error(`❌ Coach ${coachId} (${coachData.email || 'sans email'}) non synchronisé vers Airtable : ${details}`, {
+    // Seuls le statut HTTP et le type d'erreur Airtable sont journalisés : la
+    // réponse brute peut citer les valeurs envoyées (e-mail, téléphone).
+    const statut = error.response ? error.response.status : null;
+    const erreurAirtable = error.response && error.response.data ? error.response.data.error : null;
+    const type = (erreurAirtable && typeof erreurAirtable === 'object' ? erreurAirtable.type : erreurAirtable)
+      || error.code || 'INCONNU';
+    logger.error(`❌ Coach ${uidCourt(coachId)}… non synchronisé vers Airtable : ${statut || 'sans réponse'} ${type}`, {
       event: 'AIRTABLE_SYNC_FAILED',
-      coachId,
-      email: coachData.email || '',
+      coachId: uidCourt(coachId),
       clubId: coachData.clubId || '',
-      details,
+      statut,
+      type: String(type),
     });
     // Trace sur le document : les coachs désynchronisés se retrouvent avec
     // un filtre airtableSyncStatus == "error" dans Firestore.
@@ -881,8 +918,9 @@ exports.changerEmailCoach = onRequest({
         if (ancienDoc.exists) await coachRef.update({ email: ancienEmailFirestore });
         if (authAChanger) await admin.auth().updateUser(uid, { email: ancienEmail, emailVerified: ancienEmailVerifie });
       } catch (rollbackError) {
-        logger.error(`❌ Changement d'e-mail de ${uid} à moitié fait (${ancienEmail} → ${nouvelEmail}), retour arrière impossible`, {
-          event: "COACH_EMAIL_DIVERGENT", uid, ancienEmail, nouvelEmail,
+        logger.error(`❌ Changement d'e-mail de ${uidCourt(uid)}… à moitié fait (@${domaineEmail(ancienEmail)} → @${domaineEmail(nouvelEmail)}), retour arrière impossible`, {
+          event: "COACH_EMAIL_DIVERGENT", uid: uidCourt(uid),
+          domaineAncien: domaineEmail(ancienEmail), domaineNouveau: domaineEmail(nouvelEmail),
           erreur: err.message, erreurRetour: rollbackError.message,
         });
       }
@@ -891,7 +929,10 @@ exports.changerEmailCoach = onRequest({
 
     // Fiche Coach modifiée (Email) : cache invalidé dans toutes les instances
     await invaliderFicheCoach(uid);
-    logger.info(`✅ E-mail du coach ${uid} changé`, { event: "COACH_EMAIL_CHANGE", uid, ancienEmail, nouvelEmail });
+    logger.info(`✅ E-mail du coach ${uidCourt(uid)}… changé`, {
+      event: "COACH_EMAIL_CHANGE", uid: uidCourt(uid),
+      domaineAncien: domaineEmail(ancienEmail), domaineNouveau: domaineEmail(nouvelEmail),
+    });
     return res.status(200).json({ success: true, email: nouvelEmail, reconnexionRequise: authAChanger });
   } catch (error) {
     console.error("❌ Erreur changerEmailCoach:", error.message);
@@ -1348,7 +1389,7 @@ const combats = demandesAccepteesRecords
       })
       .filter(c => c.dateRaw);
 
-    console.log(`📅 ${combats.length} combats trouvés pour ${coachEmail}`);
+    console.log(`📅 ${combats.length} combats trouvés (coach ${uidCourt(uid)}…)`);
 
     return res.status(200).json({ success: true, evenements, combats });
 
@@ -1487,7 +1528,7 @@ exports.getMatchsPossibles = onRequest({
    const dateSouhaitee = req.query.dateSouhaitee || null;
 if (!boxeurId) return res.status(400).json({ error: "boxeurId manquant" });
 
-    console.log('🔍 Recherche matchs pour boxeurId:', boxeurId, '| coachEmail:', coachEmail, '| date:', dateSouhaitee);
+    console.log('🔍 Recherche matchs pour boxeurId:', boxeurId, '| coach:', `${uidCourt(uid)}…`, '| date:', dateSouhaitee);
 
     const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
       .base(process.env.AIRTABLE_BASE_ID_SECURE);
@@ -1761,8 +1802,8 @@ exports.addDemandeMatch = onRequest({
     if (correspondances.size > 1) {
       // Homonymes (deux de mes boxeurs, ou deux adversaires, de même nom) :
       // on ne choisit pas au hasard à qui rattacher le combat.
-      logger.error(`❌ addDemandeMatch: ${correspondances.size} combats possibles pour ces noms (${auth.email})`, {
-        event: "DEMANDE_MATCH_AMBIGUE", email: auth.email, correspondances: [...correspondances.keys()],
+      logger.error(`❌ addDemandeMatch: ${correspondances.size} combats possibles pour ces noms (coach ${uidCourt(auth.uid)}…)`, {
+        event: "DEMANDE_MATCH_AMBIGUE", uid: uidCourt(auth.uid), correspondances: [...correspondances.keys()],
       });
       return res.status(409).json({
         error: "Plusieurs boxeurs portent ce nom. Mettez l'application à jour pour envoyer cette demande.",

@@ -23,13 +23,17 @@ const telephonesEgaux = (a, b) => String(a || "").trim() === String(b || "").tri
 const estUidFirebase = (uid) => typeof uid === "string" && /^[A-Za-z0-9]{1,128}$/.test(uid);
 
 // Fiches Coach portant ce Firebase UID (champ écrit par le serveur seul).
-async function lireFichesCoachParUid(base, uid) {
+// L'uid n'est inséré dans la formule que s'il ne contient que des lettres et
+// des chiffres (estUidFirebase) : ni guillemet, ni accolade, ni barre oblique
+// inverse ne peuvent l'atteindre. Le contrôle exact reste à faire par l'appelant.
+// `champs` : champs lus (par défaut ceux de la synchro du téléphone) ; null
+// pour toute la fiche (authentifierCoach).
+const CHAMPS_TELEPHONE = ["Email", "Firebase UID", "Téléphone"];
+async function lireFichesCoachParUid(base, uid, { champs = CHAMPS_TELEPHONE } = {}) {
   if (!estUidFirebase(uid)) return [];
-  return base("Coach").select({
-    filterByFormula: `{Firebase UID} = "${uid}"`,
-    fields: ["Email", "Firebase UID", "Téléphone"],
-    maxRecords: 10,
-  }).all();
+  const options = { filterByFormula: `{Firebase UID} = "${uid}"`, maxRecords: 10 };
+  if (champs) options.fields = champs;
+  return base("Coach").select(options).all();
 }
 
 // Une seule fiche porte l'uid : c'est elle. Plusieurs : celle dont l'e-mail est

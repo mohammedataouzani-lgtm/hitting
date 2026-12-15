@@ -54,6 +54,11 @@ Date.now = () => vraiNow() + decalageHorloge;
 const mailsEnvoyes = [];
 let echecSignature = false;
 let echecVersionFiche = false;
+// Comportement réel d'Airtable (14 et 15/12/2026) : find() sur une fiche
+// supprimée répond 403 INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND, pas 404.
+let airtable403SiAbsente = false;
+let echecDestroy = null; // statut HTTP renvoyé par destroy(), ou null
+let echecAxiosPost = null; // réponse d'erreur d'axios.post, ou null
 function resetTables() {
   firestoreDocs = {};
   authUsers = {
@@ -68,6 +73,9 @@ function resetTables() {
   echecTransaction = false;
   echecSignature = false;
   echecVersionFiche = false;
+  airtable403SiAbsente = false;
+  echecDestroy = null;
+  echecAxiosPost = null;
   cacheFicheCoach.vider();
   decalageHorloge = 0;
   mailsEnvoyes.length = 0;
@@ -186,6 +194,7 @@ function fakeBase(tableName) {
     find: async (id) => {
       calls.push({ op: "find", table: tableName, id });
       const r = rows().find((x) => x.id === id);
+      if (!r && airtable403SiAbsente) { const e = new Error("You are not authorized to perform this operation"); e.statusCode = 403; throw e; }
       if (!r) { const e = new Error("NOT_FOUND"); e.statusCode = 404; throw e; }
       return r;
     },
@@ -194,7 +203,10 @@ function fakeBase(tableName) {
       if (echecUpdateAirtable) throw new Error(typeof echecUpdateAirtable === "string" ? echecUpdateAirtable : "Airtable indisponible");
       calls.push({ op: "update", table: tableName, id, fields }); return { id };
     },
-    destroy: async (id) => { calls.push({ op: "destroy", table: tableName, id }); return { id }; },
+    destroy: async (id) => {
+      if (echecDestroy) { const e = new Error(echecDestroy === 403 ? "You are not authorized to perform this operation" : "NOT_FOUND"); e.statusCode = echecDestroy; throw e; }
+      calls.push({ op: "destroy", table: tableName, id }); return { id };
+    },
   };
 }
 
@@ -210,7 +222,11 @@ const mocks = {
   } },
   nodemailer: { createTransport: () => ({ sendMail: async (m) => { mailsEnvoyes.push(m); return {}; } }) },
   axios: {
-    post: async (url, body) => { calls.push({ op: "axios.post", url, body }); return { data: { id: ID(98) } }; },
+    post: async (url, body) => {
+      calls.push({ op: "axios.post", url, body });
+      if (echecAxiosPost) { const e = new Error("Request failed"); e.response = echecAxiosPost; throw e; }
+      return { data: { id: ID(98) } };
+    },
     patch: async (url, body) => { calls.push({ op: "axios.patch", url, body }); return { data: {} }; },
     get: async (url) => { calls.push({ op: "axios.get", url }); return { data: {} }; },
     delete: async (url) => { calls.push({ op: "axios.delete", url }); return {}; },
@@ -502,36 +518,168 @@ async function test(name, f) {
   });
 
   // --- Repli par uid (e-mail divergent entre Firebase Auth et Airtable) ---
+  // La fiche est cherchée par son « Firebase UID », jamais par
+  // coaches/{uid}.airtableRecordId (seulement comparé, pour avertissement).
   const logue = (evenement) => calls.some((c) => c.op === "log" && c.a[1] && c.a[1].event === evenement);
-  await test("repli : e-mail Auth changé, fiche retrouvée par airtableRecordId → 200 + log", async () => {
+  const averti = (evenement) => calls.find((c) => c.op === "warn" && c.a[1] && c.a[1].event === evenement);
+  const journaux = () => JSON.stringify(calls.filter((c) => c.op === "log" || c.op === "warn"));
+  const ficheAbsente = (r) => {
+    assert.strictEqual(r.statusCode, 403, JSON.stringify(r.body));
+    assert.strictEqual(r.body.code, "FICHE_COACH_ABSENTE");
+    assert.strictEqual(r.body.error, "Votre inscription n'est pas terminée. Contactez-nous pour la finaliser.");
+  };
+  await test("repli : e-mail Auth changé, fiche trouvée par Firebase UID → 200 + log, sans e-mail", async () => {
     firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr", airtableRecordId: COACH_ALICE };
     const r = await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" });
     assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
     assert.deepStrictEqual(calls.find((c) => c.op === "create").fields["Liaison vers Coach"], [COACH_ALICE]);
+    // Recherche par formule sur le Firebase UID, toute la fiche lue, aucun find()
+    const parUid = calls.find((c) => c.op === "select" && c.table === "Coach" && /\{Firebase UID\}/.test(c.opts.filterByFormula || ""));
+    assert.ok(parUid, "recherche par Firebase UID absente");
+    assert.strictEqual(parUid.opts.filterByFormula, '{Firebase UID} = "uidAlice"');
+    assert.strictEqual(parUid.opts.fields, undefined);
+    assert.ok(!calls.some((c) => c.op === "find" && c.table === "Coach"));
     assert.ok(logue("COACH_EMAIL_DIVERGENT"));
+    assert.ok(!averti("COACH_AIRTABLE_ID_DIVERGENT"), "airtableRecordId identique : pas d'avertissement");
+    assert.ok(!journaux().includes("@"), journaux());
+    assert.ok(!journaux().includes("uidAlice"), "uid complet journalisé");
   });
   await test("repli : l'e-mail utilisé ensuite est celui de la fiche (Bob répond à sa demande)", async () => {
     firestoreDocs["coaches/uidBob"] = { airtableRecordId: COACH_BOB };
     const r = await call("updateDemandeMatch", "tok-bob-nouveau", { demandeId: DEMANDE, statut: "Accepté" });
     assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
   });
-  await test("repli : airtableRecordId vers la fiche d'un autre coach → 403 + log", async () => {
-    // Document piégé par défaut : airtableRecordId = fiche de Bob, Firebase UID uidBob
+  await test("repli : aucune fiche pour l'e-mail ni pour l'uid → 403 FICHE_COACH_ABSENTE (pas 500)", async () => {
+    // Document piégé par défaut : airtableRecordId = fiche de Bob, ignoré
     const r = await call("addBoxeurEnAttente", "tok-orphan", { nom: "X" });
-    assert.strictEqual(r.statusCode, 403);
-    assert.ok(logue("COACH_REPLI_UID_REFUSE"));
+    ficheAbsente(r);
     assert.ok(!calls.some((c) => c.op === "create"));
+    assert.ok(!calls.some((c) => c.op === "find" && c.table === "Coach"));
   });
-  await test("repli : fiche sans Firebase UID → 403", async () => {
+  await test("repli : fiche sans Firebase UID → 403 FICHE_COACH_ABSENTE", async () => {
     delete tables.Coach[0].fields["Firebase UID"];
     firestoreDocs["coaches/uidAlice"] = { airtableRecordId: COACH_ALICE };
-    assert.strictEqual((await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" })).statusCode, 403);
+    ficheAbsente(await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" }));
   });
-  await test("repli : airtableRecordId absent ou fiche supprimée → 403", async () => {
+  await test("repli : Firebase UID proche mais différent (casse, espace) → refusé par le contrôle exact", async () => {
+    tables.Coach[0].fields["Firebase UID"] = "uidalice";
+    ficheAbsente(await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" }));
+    tables.Coach[0].fields["Firebase UID"] = "uidAlice ";
+    ficheAbsente(await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" }));
+  });
+  await test("repli : plusieurs fiches pour le même Firebase UID → 403 + COACH_FICHES_MULTIPLES, sans e-mail", async () => {
+    tables.Coach.push({ id: ID(3), fields: { Email: "alice.double@club.fr", "Firebase UID": "uidAlice", Club: [ID(15)] } });
+    const r = await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" });
+    ficheAbsente(r);
+    const log = calls.find((c) => c.op === "log" && c.a[1] && c.a[1].event === "COACH_FICHES_MULTIPLES");
+    assert.ok(log, "COACH_FICHES_MULTIPLES absent");
+    assert.strictEqual(log.a[1].critere, "uid");
+    assert.deepStrictEqual(log.a[1].ids.sort(), [COACH_ALICE, ID(3)].sort());
+    assert.ok(!calls.some((c) => c.op === "create"));
+    assert.ok(!journaux().includes("@") && !journaux().includes("uidAlice"), journaux());
+  });
+  await test("repli : airtableRecordId absent ou d'une autre fiche → fiche trouvée par l'uid, avertissement, Firestore intact", async () => {
     firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr" };
-    assert.strictEqual((await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" })).statusCode, 403);
+    assert.strictEqual((await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" })).statusCode, 200);
+    assert.strictEqual(averti("COACH_AIRTABLE_ID_DIVERGENT").a[1].etat, "ID_ABSENT");
+    cacheFicheCoach.vider(); // sinon la fiche du premier appel est servie par le cache
     firestoreDocs["coaches/uidAlice"] = { airtableRecordId: ID(555) };
-    assert.strictEqual((await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" })).statusCode, 403);
+    assert.strictEqual((await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" })).statusCode, 200);
+    const avert = averti("COACH_AIRTABLE_ID_DIVERGENT").a[1];
+    assert.deepStrictEqual(avert, { event: "COACH_AIRTABLE_ID_DIVERGENT", uid: "uidAli", ficheId: COACH_ALICE, etat: "AUTRE_FICHE" });
+    assert.ok(!calls.some((c) => (c.op === "fs.update" || c.op === "fs.set") && c.p === "coaches/uidAlice"));
+  });
+  await test("repli : coaches/{uid} illisible → fiche acceptée quand même, avertissement", async () => {
+    // Le document Firestore du coach n'est relu que pour la comparaison
+    const docOrig = mocks["firebase-admin"].firestore;
+    firestoreDocs["coaches/uidAlice"] = { airtableRecordId: COACH_ALICE };
+    const r = await (async () => {
+      const fsMock = docOrig();
+      mocks["firebase-admin"].firestore = Object.assign(() => ({
+        ...fsMock,
+        doc: (p) => (p === "coaches/uidAlice" ? { path: p, get: async () => { throw new Error("Firestore indisponible"); } } : fsMock.doc(p)),
+      }), docOrig);
+      try { return await call("addBoxeurEnAttente", "tok-alice-nouvelle", { nom: "X" }); }
+      finally { mocks["firebase-admin"].firestore = docOrig; }
+    })();
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.ok(averti("COACH_AIRTABLE_ID_NON_COMPARE"));
+  });
+  await test("repli : airtableRecordId mort dans Firestore (15/12, 19:34) → 403 FICHE_COACH_ABSENTE, plus de 500", async () => {
+    // Compte connecté, fiche Coach supprimée d'Airtable, coaches/{uid} resté en place.
+    // Airtable répondrait 403 à un find() sur cet identifiant : il ne doit plus être appelé.
+    airtable403SiAbsente = true;
+    firestoreDocs["coaches/uidOrphan"] = { email: "orphan@club.fr", airtableRecordId: ID(777), clubId: CLUB_LIBRE };
+    for (const fn of ["getDashboardStats", "getEvenements", "getNotifications"]) {
+      const r = await call(fn, "tok-orphan");
+      ficheAbsente(r);
+      assert.ok(!calls.some((c) => c.op === "find" && c.table === "Coach"), `${fn} : find() sur la fiche morte`);
+    }
+  });
+  await test("deleteCoachAccount : airtableRecordId mort, fiche déjà supprimée → 200, compte Auth et coaches/ supprimés", async () => {
+    airtable403SiAbsente = true;
+    firestoreDocs["coaches/uidOrphan"] = { email: "orphan@club.fr", airtableRecordId: ID(777) };
+    const r = await call("deleteCoachAccount", "tok-orphan");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.ok(calls.some((c) => c.op === "deleteUser" && c.uid === "uidOrphan"));
+    assert.ok(calls.some((c) => c.op === "fs.delete" && c.p === "coaches/uidOrphan"));
+    assert.ok(!calls.some((c) => c.op === "destroy"));
+    assert.ok(!calls.some((c) => c.op === "find" && c.table === "Coach"));
+  });
+  for (const statut of [403, 404]) {
+    await test(`deleteCoachAccount : fiche disparue au moment de la supprimer (${statut}) → 200, compte supprimé quand même`, async () => {
+      firestoreDocs["coaches/uidAlice"] = { airtableRecordId: COACH_ALICE };
+      echecDestroy = statut;
+      const r = await call("deleteCoachAccount", "tok-alice-nouvelle");
+      assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+      assert.ok(calls.some((c) => c.op === "deleteUser" && c.uid === "uidAlice"));
+      assert.ok(calls.some((c) => c.op === "fs.delete" && c.p === "coaches/uidAlice"));
+    });
+  }
+  await test("syncCoachToAirtableV2 : échec Airtable journalisé avec statut et type seulement", async () => {
+    echecAxiosPost = { status: 422, data: { error: { type: "INVALID_VALUE_FOR_COLUMN", message: 'Valeur "06 11 22 33 44" refusée pour alice@club.fr' } } };
+    await fns.syncCoachToAirtableV2({
+      params: { coachId: "uidAlice" },
+      data: { data: () => ({ email: "alice@club.fr", firstName: "Alice", telephone: "06 11 22 33 44", clubId: CLUB_ALICE }) },
+    });
+    const log = calls.find((c) => c.op === "log" && c.a[1] && c.a[1].event === "AIRTABLE_SYNC_FAILED");
+    assert.ok(log, "AIRTABLE_SYNC_FAILED absent");
+    assert.deepStrictEqual(log.a[1], { event: "AIRTABLE_SYNC_FAILED", coachId: "uidAli", clubId: CLUB_ALICE, statut: 422, type: "INVALID_VALUE_FOR_COLUMN" });
+    const texte = JSON.stringify(log.a);
+    assert.ok(!texte.includes("@") && !texte.includes("06 11") && !texte.includes("uidAlice"), texte);
+  });
+  await test("journaux : plus d'e-mail en clair dans getEvenements, getMatchsPossibles ni changerEmailCoach", async () => {
+    const lignes = [];
+    const vraiLog = consoleLog;
+    const capture = (...a) => lignes.push(a.join(" "));
+    // logger.info est muet dans les doublures : capturé le temps du test
+    const loggerMock = mocks["firebase-functions"].logger;
+    const vraiInfo = loggerMock.info;
+    const infos = [];
+    loggerMock.info = (...a) => infos.push(a);
+    process.env.CHANGEMENT_EMAIL_OUVERT = "1"; // fonction fermée en production
+    // call() coupe console.log pendant l'appel : appel capturé à la place
+    const appel = async (fn, tok, body, query) => {
+      const res = { statusCode: 200, body: null, set() {}, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; }, send(b) { this.body = b; return this; } };
+      calls.length = 0;
+      console.log = capture;
+      try { await fns[fn]({ method: fn === "getMatchsPossibles" ? "GET" : "POST", headers: { authorization: `Bearer ${tok}` }, body: body || {}, query: query || {} }, res); }
+      finally { console.log = vraiLog; }
+      return res;
+    };
+    let changement;
+    try {
+      await appel("getEvenements", "tok-alice");
+      await appel("getMatchsPossibles", "tok-alice", {}, { boxeurId: BOX_ALICE });
+      changement = await appel("changerEmailCoach", "tok-alice-recent", { nouvelEmail: "alice2@club.fr" });
+    } finally { loggerMock.info = vraiInfo; }
+    assert.strictEqual(changement.statusCode, 200, JSON.stringify(changement.body));
+    const info = infos.find((a) => a[1] && a[1].event === "COACH_EMAIL_CHANGE");
+    assert.deepStrictEqual(info[1], { event: "COACH_EMAIL_CHANGE", uid: "uidAli", domaineAncien: "club.fr", domaineNouveau: "club.fr" });
+    const tout = lignes.join("\n") + JSON.stringify(infos) + journaux();
+    assert.ok(lignes.some((l) => l.includes("combats trouvés (coach uidAli…)")), lignes.join("\n"));
+    assert.ok(lignes.some((l) => l.includes("Recherche matchs") && l.includes("uidAli…")), lignes.join("\n"));
+    assert.ok(!tout.includes("@club.fr"), tout);
   });
 
   // --- getBoxeurs ---
