@@ -191,7 +191,7 @@ function fakeBase(tableName) {
     },
     create: async (fields) => { calls.push({ op: "create", table: tableName, fields }); return { id: ID(99) }; },
     update: async (id, fields) => {
-      if (echecUpdateAirtable) throw new Error("Airtable indisponible");
+      if (echecUpdateAirtable) throw new Error(typeof echecUpdateAirtable === "string" ? echecUpdateAirtable : "Airtable indisponible");
       calls.push({ op: "update", table: tableName, id, fields }); return { id };
     },
     destroy: async (id) => { calls.push({ op: "destroy", table: tableName, id }); return { id }; },
@@ -200,7 +200,7 @@ function fakeBase(tableName) {
 
 const mocks = {
   "firebase-functions/v2/https": { onRequest: (opts, h) => h },
-  "firebase-functions/v2/firestore": { onDocumentCreated: (o, h) => h },
+  "firebase-functions/v2/firestore": { onDocumentCreated: (o, h) => h, onDocumentUpdated: (o, h) => h },
   "firebase-functions/v2": { setGlobalOptions: () => {} },
   "firebase-functions/v2/scheduler": { onSchedule: (o, h) => h },
   "firebase-functions": { logger: {
@@ -1183,6 +1183,87 @@ async function test(name, f) {
     const r = await call("getBoxeurs", "tok-alice");
     assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
     assert.strictEqual(calls.filter((c) => c.op === "axios.get").length, 0);
+  });
+
+  // --- A6 (n° 23) : syncTelephoneCoach ---
+  async function declencherTelephone(uid, avant, apres, docActuel = apres) {
+    firestoreDocs[`coaches/${uid}`] = docActuel;
+    calls.length = 0;
+    console.log = () => {};
+    try {
+      await fns.syncTelephoneCoach({ params: { coachId: uid }, data: { before: { data: () => avant }, after: { data: () => apres } } });
+    } finally { console.log = consoleLog; }
+  }
+  const majTelephone = () => calls.filter((c) => c.op === "update" && c.table === "Coach");
+  const journal = (op) => JSON.stringify(calls.filter((c) => c.op === op));
+  const NUM = "07 11 22 33 44";
+
+  await test("A6 : numéro changé → fiche Coach du coach mise à jour, cache invalidé, rien écrit dans coaches/", async () => {
+    await declencherTelephone("uidAlice", { telephone: "06 00 00 00 00" }, { telephone: NUM });
+    assert.deepStrictEqual(majTelephone().map((c) => [c.id, c.fields]), [[COACH_ALICE, { "Téléphone": NUM }]]);
+    assert.ok(calls.some((c) => c.op === "fs.set" && c.p === "versionsFicheCoach/uidAlice"));
+    assert.ok(!calls.some((c) => ["fs.set", "fs.update"].includes(c.op) && c.p.startsWith("coaches/")));
+  });
+  await test("A6 : seul l'avatar change → aucun appel Airtable", async () => {
+    await declencherTelephone("uidAlice", { telephone: NUM, avatarUrl: "a" }, { telephone: NUM, avatarUrl: "b" });
+    assert.strictEqual(calls.filter((c) => ["select", "update", "find"].includes(c.op)).length, 0);
+  });
+  await test("A6 : numéro au format refusé (nombre, 200 caractères, lettres) → rien écrit", async () => {
+    for (const mauvais of [612345678, "0".repeat(200), "06 ab cd"]) {
+      await declencherTelephone("uidAlice", { telephone: "06" }, { telephone: mauvais });
+      assert.strictEqual(majTelephone().length, 0, String(mauvais));
+      assert.ok(journal("warn").includes("FORMAT"));
+    }
+  });
+  await test("A6 : e-mail non vérifié ou compte Auth absent → rien lu ni écrit dans Airtable", async () => {
+    authUsers.uidAlice.emailVerified = false;
+    await declencherTelephone("uidAlice", { telephone: "06" }, { telephone: NUM });
+    assert.strictEqual(calls.filter((c) => ["select", "update"].includes(c.op)).length, 0);
+    assert.ok(journal("warn").includes("EMAIL_NON_VERIFIE"));
+    await declencherTelephone("uidFantome", { telephone: "06" }, { telephone: NUM });
+    assert.strictEqual(calls.filter((c) => ["select", "update"].includes(c.op)).length, 0);
+  });
+  await test("A6 : aucune fiche pour l'uid → rien écrit (journalisé)", async () => {
+    await declencherTelephone("uidOrphan", { telephone: "06" }, { telephone: NUM });
+    assert.strictEqual(majTelephone().length, 0);
+    assert.ok(journal("warn").includes("AUCUNE_FICHE"));
+  });
+  await test("A6 : deux fiches au même uid → celle à l'e-mail du compte ; sinon rien", async () => {
+    tables.Coach.push({ id: ID(8), fields: { Email: "doublon@club.fr", "Firebase UID": "uidAlice" } });
+    await declencherTelephone("uidAlice", { telephone: "06" }, { telephone: NUM });
+    assert.deepStrictEqual(majTelephone().map((c) => c.id), [COACH_ALICE]);
+    tables.Coach.find((c) => c.id === COACH_ALICE).fields.Email = "ancienne@club.fr";
+    await declencherTelephone("uidAlice", { telephone: "06" }, { telephone: "07" });
+    assert.strictEqual(majTelephone().length, 0);
+    assert.ok(journal("warn").includes("FICHES_AMBIGUES"));
+  });
+  await test("A6 : airtableRecordId piégé (Bob) dans coaches/ ignoré", async () => {
+    await declencherTelephone("uidAlice", { telephone: "06" }, { telephone: NUM }, { telephone: NUM, airtableRecordId: COACH_BOB });
+    assert.deepStrictEqual(majTelephone().map((c) => c.id), [COACH_ALICE]);
+  });
+  await test("A6 : valeur actuelle de Firestore écrite, pas celle de l'événement (désordre)", async () => {
+    await declencherTelephone("uidAlice", { telephone: "06" }, { telephone: "07" }, { telephone: "08 08 08 08 08" });
+    assert.deepStrictEqual(majTelephone().map((c) => c.fields), [{ "Téléphone": "08 08 08 08 08" }]);
+  });
+  await test("A6 : fiche déjà à jour → aucune écriture ; numéro effacé → champ vidé", async () => {
+    tables.Coach.find((c) => c.id === COACH_ALICE).fields["Téléphone"] = NUM;
+    await declencherTelephone("uidAlice", { telephone: "06" }, { telephone: ` ${NUM} ` });
+    assert.strictEqual(majTelephone().length, 0);
+    await declencherTelephone("uidAlice", { telephone: NUM }, { telephone: "" });
+    assert.deepStrictEqual(majTelephone().map((c) => c.fields), [{ "Téléphone": null }]);
+  });
+  await test("A6 : échec Airtable → erreur journalisée sans numéro ni uid, cache non invalidé", async () => {
+    echecUpdateAirtable = `INVALID_VALUE_FOR_COLUMN: "${NUM}" refusé pour uidAlice`;
+    await declencherTelephone("uidAlice", { telephone: "06" }, { telephone: NUM });
+    const erreurs = journal("log");
+    assert.ok(erreurs.includes("TELEPHONE_SYNC_ECHEC"), erreurs);
+    assert.ok(erreurs.includes(COACH_ALICE));
+    assert.ok(!erreurs.includes(NUM) && !erreurs.includes("uidAlice"), erreurs);
+    assert.ok(!calls.some((c) => c.op === "fs.set" && c.p === "versionsFicheCoach/uidAlice"));
+  });
+  await test("A6 : document coaches/ supprimé entre-temps → rien", async () => {
+    await declencherTelephone("uidAlice", { telephone: "06" }, { telephone: NUM }, null);
+    assert.strictEqual(calls.filter((c) => ["select", "update"].includes(c.op)).length, 0);
   });
 
   console.log("\nMesure A5 (n° 20) — données d'Alice + " + AUTRES + " lignes d'autres coachs par table :");

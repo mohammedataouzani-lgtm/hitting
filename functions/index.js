@@ -2,13 +2,14 @@ const util = require('util');
 global.util = util;
 
 const { onRequest } = require("firebase-functions/v2/https");
-const { onDocumentCreated } = require("firebase-functions/v2/firestore");
+const { onDocumentCreated, onDocumentUpdated } = require("firebase-functions/v2/firestore");
 const { setGlobalOptions } = require("firebase-functions/v2");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { logger } = require("firebase-functions");
 
 const admin = require("firebase-admin");
 const cacheFicheCoach = require("./cacheFicheCoach");
+const telephoneCoach = require("./telephoneCoach");
 const axios = require("axios");
 const crypto = require("crypto");
 const Airtable = require("airtable");
@@ -536,6 +537,73 @@ exports.syncCoachToAirtableV2 = onDocumentCreated({
       console.error('❌ Impossible de marquer l\'échec de synchro sur le coach', coachId, updateError.message);
     }
   }
+});
+
+// ===== CLOUD FUNCTION v2: syncTelephoneCoach (n° 23) =====
+// Les apps (1.0.5 et suivantes) écrivent le téléphone dans coaches/{uid}
+// seulement. Ce déclencheur reporte le numéro dans la fiche Coach Airtable.
+// - Ne fait rien si `telephone` n'a pas changé (avatar, jeton push…).
+// - Écrit la valeur actuelle du document, pas celle de l'événement : si deux
+//   modifications arrivent dans le désordre, Airtable garde la dernière.
+// - Exige un compte Auth à l'e-mail vérifié (comme le lot 0).
+// - Fiche retrouvée par son « Firebase UID » (écrit par le serveur seul), jamais
+//   par l'airtableRecordId du document Firestore.
+// - N'écrit pas dans coaches/{uid} : pas de boucle.
+// - Pas de nouvel essai automatique : en cas d'échec, l'erreur est journalisée
+//   (TELEPHONE_SYNC_ECHEC) ; réenregistrer le numéro dans l'app suffit, ou
+//   scripts/rattrapageTelephones.js.
+// Les journaux ne contiennent ni le numéro ni l'uid.
+exports.syncTelephoneCoach = onDocumentUpdated({
+  document: 'coaches/{coachId}',
+  secrets: ["AIRTABLE_SECRET_KEY", "AIRTABLE_BASE_ID_SECURE"]
+}, async (event) => {
+  const uid = event.params.coachId;
+  const avant = (event.data && event.data.before && event.data.before.data()) || {};
+  const apres = (event.data && event.data.after && event.data.after.data()) || {};
+  if (avant.telephone === apres.telephone) return;
+
+  const refus = (raison) => logger.warn(`⚠️ syncTelephoneCoach : fiche Coach non mise à jour (${raison})`, { event: "TELEPHONE_SYNC_REFUSE", raison });
+  let telephone;
+  // Le message d'Airtable peut citer la valeur refusée : numéro et uid retirés
+  const masquer = (texte) => {
+    let t = String(texte).split(uid).join("<uid>");
+    if (telephone && telephone.valeur) t = t.split(telephone.valeur).join("<numéro>");
+    return t.slice(0, 300);
+  };
+  const echec = (etape, err, airtableRecordId = null) => logger.error(`❌ syncTelephoneCoach : fiche Coach non mise à jour (${etape})`, {
+    event: "TELEPHONE_SYNC_ECHEC", etape, airtableRecordId,
+    code: err.statusCode || err.code || null,
+    erreur: masquer(err.message || err),
+  });
+
+  let user;
+  try {
+    const snap = await admin.firestore().doc(`coaches/${uid}`).get();
+    if (!snap.exists) return;
+    telephone = telephoneCoach.normaliserTelephone(snap.get("telephone"));
+    if (!telephone.valide) { refus("FORMAT"); return; }
+    user = await admin.auth().getUser(uid);
+  } catch (err) {
+    if (err.code === "auth/user-not-found") { refus("COMPTE_ABSENT"); return; }
+    echec("LECTURE", err);
+    return;
+  }
+  if (!user.emailVerified) { refus("EMAIL_NON_VERIFIE"); return; }
+
+  const base = creerBaseAirtable();
+  let ficheId = null;
+  try {
+    const choix = telephoneCoach.choisirFicheCoach(await telephoneCoach.lireFichesCoachParUid(base, uid), uid, user.email);
+    if (!choix.fiche) { refus(choix.raison); return; }
+    ficheId = choix.fiche.id;
+    if (telephoneCoach.telephonesEgaux((choix.fiche.fields || {})["Téléphone"], telephone.valeur)) return;
+    await base("Coach").update(ficheId, { "Téléphone": telephoneCoach.valeurAirtable(telephone.valeur) });
+  } catch (err) {
+    echec("AIRTABLE", err, ficheId);
+    return;
+  }
+  // getCoachProfile lit le téléphone dans la fiche : le cache doit être relu
+  await invaliderFicheCoach(uid);
 });
 
 // ===== CLOUD FUNCTION v2: addBoxeurEnAttente =====
