@@ -81,6 +81,33 @@ function formatDateSouhaitee(isoString) {
 }
 
 // ─────────────────────────────────────────────
+// GLISSER LA POIGNÉE VERS LE BAS POUR FERMER UNE FEUILLE
+// Les panHandlers ne sont attachés qu'à la poignée (handleRow, 44 pt) : les
+// éléments de liste et les boutons de la feuille reçoivent toujours les
+// touchers. Avant, le PanResponder couvrait toute la feuille et prenait un
+// simple toucher pour un balayage : sur iPhone, la feuille se fermait.
+// ─────────────────────────────────────────────
+function useGlissementFermeture(translateY, close, open) {
+  // Toujours les dernières versions de close / open (le PanResponder est créé une fois)
+  const actions = useRef({ close, open });
+  actions.current = { close, open };
+  return useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => false,
+      // Seulement un mouvement vertical vers le bas
+      onMoveShouldSetPanResponder: (_, g) => g.dy > 10 && Math.abs(g.dy) > Math.abs(g.dx),
+      onPanResponderMove: (_, g) => { if (g.dy > 0) translateY.setValue(g.dy); },
+      onPanResponderRelease: (_, g) => {
+        if (g.dy > 120 || (g.vy > 0.5 && g.dy > 40)) actions.current.close();
+        else actions.current.open();
+      },
+      // Geste interrompu par le système : la feuille revient en place
+      onPanResponderTerminate: () => actions.current.open(),
+    })
+  ).current;
+}
+
+// ─────────────────────────────────────────────
 // BILAN BOTTOM SHEET
 // ─────────────────────────────────────────────
 function BilanBottomSheet({ visible, onClose, stats }) {
@@ -98,14 +125,7 @@ function BilanBottomSheet({ visible, onClose, stats }) {
     if (visible) { translateY.setValue(BOTTOM_SHEET_MAX_HEIGHT); open(); }
   }, [visible, open, translateY]);
 
-  const panResponder = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 5,
-      onPanResponderMove: (_, g) => { if (g.dy > 0) translateY.setValue(g.dy); },
-      onPanResponderRelease: (_, g) => { if (g.dy > 120 || g.vy > 0.5) close(); else open(); },
-    })
-  ).current;
+  const panResponder = useGlissementFermeture(translateY, close, open);
 
   if (!visible) return null;
 
@@ -137,8 +157,8 @@ function BilanBottomSheet({ visible, onClose, stats }) {
         <View style={bs.overlay} />
       </TouchableWithoutFeedback>
 
-      <Animated.View style={[bs.sheet, { height: BOTTOM_SHEET_MAX_HEIGHT, transform: [{ translateY }] }]} {...panResponder.panHandlers}>
-        <View style={bs.handleRow}><View style={bs.handle} /></View>
+      <Animated.View style={[bs.sheet, { height: BOTTOM_SHEET_MAX_HEIGHT, transform: [{ translateY }] }]}>
+        <View style={bs.handleRow} {...panResponder.panHandlers}><View style={bs.handle} /></View>
 
         <ScrollView showsVerticalScrollIndicator={false} bounces={false} style={bs.scrollContent}>
           <Text style={bs.title}>Bilan saison</Text>
@@ -208,14 +228,7 @@ function EvenementDetailBottomSheet({ visible, onClose, eventInfo, onVoirEveneme
     if (visible) { translateY.setValue(SCREEN_HEIGHT); open(); }
   }, [visible, open, translateY]);
 
-  const panResponder = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 5,
-      onPanResponderMove: (_, g) => { if (g.dy > 0) translateY.setValue(g.dy); },
-      onPanResponderRelease: (_, g) => { if (g.dy > 120 || g.vy > 0.5) close(); else open(); },
-    })
-  ).current;
+  const panResponder = useGlissementFermeture(translateY, close, open);
 
   if (!visible || !eventInfo) return null;
 
@@ -225,8 +238,8 @@ function EvenementDetailBottomSheet({ visible, onClose, eventInfo, onVoirEveneme
         <View style={eds.overlay} />
       </TouchableWithoutFeedback>
 
-      <Animated.View style={[eds.sheet, { transform: [{ translateY }] }]} {...panResponder.panHandlers}>
-        <View style={eds.handleRow}><View style={eds.handle} /></View>
+      <Animated.View style={[eds.sheet, { transform: [{ translateY }] }]}>
+        <View style={eds.handleRow} {...panResponder.panHandlers}><View style={eds.handle} /></View>
         <EvenementDetailContenu
           eventInfo={eventInfo}
           fermer={close}
@@ -318,7 +331,8 @@ function EvenementDetailContenu({ eventInfo, fermer, onVoirEvenements, onVoirDem
 const eds = StyleSheet.create({
   overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.35)' },
   sheet: { position: 'absolute', bottom: 0, left: 0, right: 0, backgroundColor: '#fff', borderTopLeftRadius: 24, borderTopRightRadius: 24, paddingHorizontal: 22, shadowColor: '#000', shadowOffset: { width: 0, height: -3 }, shadowOpacity: 0.15, shadowRadius: 10, elevation: 20 },
-  handleRow: { alignItems: 'center', paddingTop: 12, paddingBottom: 8 },
+  // Zone de glissement : 44 pt de haut au minimum
+  handleRow: { alignItems: 'center', justifyContent: 'center', minHeight: 44, paddingTop: 12, paddingBottom: 8 },
   handle: { width: 40, height: 5, borderRadius: 3, backgroundColor: '#CCC' },
   badgeRow: { flexDirection: 'row', marginBottom: 12 },
   typeBadge: { borderRadius: 8, paddingHorizontal: 12, paddingVertical: 5 },
@@ -366,14 +380,7 @@ function DayEventsListModal({ visible, onClose, events, onVoirEvenements, onVoir
     if (visible) { translateY.setValue(SCREEN_HEIGHT); open(); }
   }, [visible, open, translateY]);
 
-  const panResponder = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 5,
-      onPanResponderMove: (_, g) => { if (g.dy > 0) translateY.setValue(g.dy); },
-      onPanResponderRelease: (_, g) => { if (g.dy > 120 || g.vy > 0.5) close(); else open(); },
-    })
-  ).current;
+  const panResponder = useGlissementFermeture(translateY, close, open);
 
   if (!visible) return null;
 
@@ -384,8 +391,8 @@ function DayEventsListModal({ visible, onClose, events, onVoirEvenements, onVoir
         <View style={dl.overlay} />
       </TouchableWithoutFeedback>
 
-      <Animated.View style={[dl.sheet, { transform: [{ translateY }] }]} {...panResponder.panHandlers}>
-        <View style={dl.handleRow}><View style={dl.handle} /></View>
+      <Animated.View style={[dl.sheet, { transform: [{ translateY }] }]}>
+        <View style={dl.handleRow} {...panResponder.panHandlers}><View style={dl.handle} /></View>
 
         {evenementChoisi ? (
           <>
@@ -441,7 +448,8 @@ function DayEventsListModal({ visible, onClose, events, onVoirEvenements, onVoir
 const dl = StyleSheet.create({
   overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.35)' },
   sheet: { position: 'absolute', bottom: 0, left: 0, right: 0, backgroundColor: '#fff', borderTopLeftRadius: 24, borderTopRightRadius: 24, paddingHorizontal: 20, shadowColor: '#000', shadowOffset: { width: 0, height: -3 }, shadowOpacity: 0.15, shadowRadius: 10, elevation: 20 },
-  handleRow: { alignItems: 'center', paddingTop: 12, paddingBottom: 8 },
+  // Zone de glissement : 44 pt de haut au minimum
+  handleRow: { alignItems: 'center', justifyContent: 'center', minHeight: 44, paddingTop: 12, paddingBottom: 8 },
   handle: { width: 40, height: 5, borderRadius: 3, backgroundColor: '#CCC' },
   title: { fontSize: 18, fontWeight: '900', color: '#111', marginBottom: 14 },
   item: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#F8F8F8', borderRadius: 14, padding: 14, marginBottom: 10, gap: 12 },
@@ -989,7 +997,8 @@ const styles = StyleSheet.create({
 const bs = StyleSheet.create({
   overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.35)' },
   sheet: { position: 'absolute', bottom: 0, left: 0, right: 0, backgroundColor: '#FAFAFA', borderTopLeftRadius: 24, borderTopRightRadius: 24, shadowColor: '#000', shadowOffset: { width: 0, height: -3 }, shadowOpacity: 0.15, shadowRadius: 10, elevation: 20 },
-  handleRow: { alignItems: 'center', paddingTop: 12, paddingBottom: 4 },
+  // Zone de glissement : 44 pt de haut au minimum
+  handleRow: { alignItems: 'center', justifyContent: 'center', minHeight: 44, paddingTop: 12, paddingBottom: 4 },
   handle: { width: 40, height: 5, borderRadius: 3, backgroundColor: '#CCC' },
   scrollContent: { paddingHorizontal: 22, paddingBottom: 40 },
   title: { fontSize: 26, fontWeight: '900', color: '#111', marginTop: 10, letterSpacing: -0.4 },
