@@ -88,6 +88,33 @@ const creerBaseAirtable = () =>
   new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
     .base(process.env.AIRTABLE_BASE_ID_SECURE);
 
+// ----- Lectures Airtable restreintes (n° 20) -----
+// Les tables ne sont plus lues en entier : chaque lecture porte un filtre.
+// Préfiltre « contient l'e-mail » : `{champ} & ""` convertit en texte un champ
+// texte comme un lookup (valeurs jointes par des virgules). FIND accepterait
+// aussi « ba@club.fr » pour « a@club.fr » : le contrôle exact fait en
+// JavaScript derrière chaque lecture reste donc indispensable.
+const formuleContientEmail = (email, ...champs) => {
+  const e = echapperFormule(String(email || "").trim().toLowerCase());
+  const tests = champs.map((champ) => `FIND("${e}", LOWER({${champ}} & ""))`);
+  return tests.length === 1 ? tests[0] : `OR(${tests.join(", ")})`;
+};
+
+// Lecture de fiches par identifiant, par lots (formule de longueur bornée).
+// Les identifiants qui n'ont pas la forme « rec… » sont ignorés : rien
+// d'autre n'est jamais inséré dans la formule.
+const TAILLE_LOT_IDS = 50;
+async function lireParIds(base, table, ids, fields) {
+  const liste = [...new Set([...ids].filter((id) => typeof id === "string" && /^rec[A-Za-z0-9]{14}$/.test(id)))];
+  const fiches = [];
+  for (let i = 0; i < liste.length; i += TAILLE_LOT_IDS) {
+    const lot = liste.slice(i, i + TAILLE_LOT_IDS);
+    const filterByFormula = `OR(${lot.map((id) => `RECORD_ID() = "${id}"`).join(", ")})`;
+    fiches.push(...await base(table).select({ filterByFormula, fields }).all());
+  }
+  return fiches;
+}
+
 // ----- Photos de licence et de boxeurs (n° 4) -----
 // Le fichier reste privé dans Storage. Airtable reçoit un lien signé et copie
 // le fichier sur ses propres serveurs : c'est cette copie que l'app affiche.
@@ -804,17 +831,16 @@ exports.getBoxeurs = onRequest({
     // aussi « ba@club.fr » pour « a@club.fr ».
     const emailFormule = echapperFormule(auth.email);
     const estAuCoach = (champ) => (record) => ((record.fields || {})[champ] || []).includes(coachId);
-    const apiKey = process.env.AIRTABLE_SECRET_KEY;
-    const baseId = process.env.AIRTABLE_BASE_ID_SECURE;
 
     // Tous les accès Airtable sont isolés dans leur propre try/catch : en cas
     // de lenteur / indisponibilité d'Airtable, on renvoie une réponse JSON
     // structurée en ~10 s au lieu de laisser la fonction tourner jusqu'au
     // timeout plateforme (60 s) — le client resterait alors bloqué sur le spinner.
+    // (L'appel « test » préalable à Airtable est supprimé : le délai de 10 s
+    // est porté par chaque requête du client ci-dessous.)
     let boxeurs = [];
     let boxeursEnAttente = [];
     try {
-      await axios.get(`https://api.airtable.com/v0/${baseId}/Boxeurs`, { headers: { Authorization: `Bearer ${apiKey}` }, params: { maxRecords: 3 }, timeout: 10000 });
       const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 }).base(process.env.AIRTABLE_BASE_ID_SECURE);
 
       // Boxeurs validés
@@ -1177,9 +1203,11 @@ exports.getEvenements = onRequest({
     });
 
     // ── Demandes acceptées (Gala + Sparring) du coach ──
+    // Préfiltre e-mail (n° 20) ; le contrôle exact reste ci-dessous.
     const demandesAccepteesRecords = await base("Demandedematch").select({
-  filterByFormula: `{Statut} = "Accepté"`
-}).all();
+      filterByFormula: `AND({Statut} = "Accepté", ${formuleContientEmail(coachEmail, "Email Coach 1", "Email coach 2")})`,
+      fields: ["Affichage combat", "Date souhaitée", "Type combat", "Email Coach 1", "Email coach 2"],
+    }).all();
 
 const combats = demandesAccepteesRecords.map(record => {
         const f = record.fields || {};
@@ -1350,8 +1378,11 @@ if (!boxeurId) return res.status(400).json({ error: "boxeurId manquant" });
 
 // Après — filtre par date uniquement si dateSouhaitee est fournie
 // ── Récupère les demandes actives (En attente + Accepté) ──
+// Seulement les demandes du coach (n° 20) : une paire déjà demandée contient
+// son boxeur, donc la demande vient de lui (coach 1) ou lui est adressée (coach 2).
 const demandesRecords = await base("Demandedematch").select({
-  filterByFormula: `OR({Statut} = "En attente", {Statut} = "Accepté")`
+  filterByFormula: `AND(OR({Statut} = "En attente", {Statut} = "Accepté"), ${formuleContientEmail(coachEmail, "Email Coach 1", "Email coach 2")})`,
+  fields: ["Date souhaitée", "Prénom de mon boxeur", "Nom de mon boxeur", "Prénom du boxeur adversaire", "Nom du boxeur adversaire"],
 }).all();
 
 const pairesDejaDemandeesSet = new Set();
@@ -1372,8 +1403,9 @@ for (const dem of demandesRecords) {
   pairesDejaDemandeesSet.add(paire);
 }
 
-    // ── Récupère tous les matchs possibles ──
+    // ── Matchs possibles du coach (préfiltre e-mail, n° 20 ; contrôle exact ci-dessous) ──
     const allRecords = await base("Matchs possibles").select({
+      filterByFormula: formuleContientEmail(coachEmail, "Email coach 1", "Email coach 2"),
       fields: [
         "Email coach 1",
         "Email coach 2",
@@ -1695,7 +1727,18 @@ exports.getDemandesMatch = onRequest({
     const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
       .base(process.env.AIRTABLE_BASE_ID_SECURE);
 
-    const allRecords = await base("Demandedematch").select().all();
+    // Préfiltre e-mail (n° 20) ; le tri envoyées / reçues reste exact ci-dessous.
+    const allRecords = await base("Demandedematch").select({
+      filterByFormula: formuleContientEmail(coachEmail, "Email Coach 1", "Email coach 2"),
+      fields: [
+        "ID Demande", "Nom de mon boxeur", "Prénom de mon boxeur",
+        "Nom du boxeur adversaire", "Prénom du boxeur adversaire",
+        "Date souhaitée", "Date demande", "Adresse du combat", "Message", "Statut",
+        "Type combat", "Club du boxeur", "Club boxeur adversaire",
+        "Catégorie de poids demandeur", "Catégorie de poids adversaire",
+        "Commentaire du refus", "Email Coach 1", "Email coach 2",
+      ],
+    }).all();
 
     const envoyees = [];
     const recues = [];
@@ -1860,7 +1903,20 @@ exports.getNotifications = onRequest({
       .base(process.env.AIRTABLE_BASE_ID_SECURE);
 
     // ── Demandes en attente (envoyées + reçues) ──
-    const demandesRecords = await base("Demandedematch").select().all();
+    // Préfiltre (n° 20) : demandes du coach, statut En attente, Accepté ou vide
+    // (un statut vide compte comme « En attente » ci-dessous). Les champs
+    // « Date souhaitée (format) » et « Date et heure » lus plus bas n'existent
+    // pas dans Demandedematch : ils ne sont pas demandés (Airtable refuserait
+    // un nom de champ inconnu) et restent vides, comme avant.
+    const demandesRecords = await base("Demandedematch").select({
+      filterByFormula: `AND(OR({Statut} = "En attente", {Statut} = "Accepté", {Statut} = ""), ${formuleContientEmail(coachEmail, "Email Coach 1", "Email coach 2")})`,
+      fields: [
+        "Email Coach 1", "Email coach 2", "Statut",
+        "Nom de mon boxeur", "Prénom de mon boxeur",
+        "Nom du boxeur adversaire", "Prénom du boxeur adversaire",
+        "Date demande", "Date souhaitée",
+      ],
+    }).all();
 const now = new Date();
     const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     const demandesEnAttente = demandesRecords
@@ -1906,7 +1962,12 @@ const now = new Date();
     let boxeursRefuses = [];
 
     if (airtableCoachId) {
-      const boxeursRecords = await base("Boxeurs en attente").select().all();
+      // Préfiltre e-mail (ARRAYJOIN d'un lien renvoie les e-mails des coachs, n° 20) ;
+      // le contrôle exact sur l'ID de la fiche Coach reste ci-dessous.
+      const boxeursRecords = await base("Boxeurs en attente").select({
+        filterByFormula: `FIND("${echapperFormule(String(coachEmail).trim().toLowerCase())}", LOWER(ARRAYJOIN({Liaison vers Coach})))`,
+        fields: ["Nom", "Prénom", "Statut de validation", "Date changement statut", "Motif du refus", "Liaison vers Coach"],
+      }).all();
 
       for (const record of boxeursRecords) {
         const f = record.fields || {};
@@ -2009,7 +2070,15 @@ exports.getCombatsATraiter = onRequest({
 
     const now = new Date();
 
-    const records = await base("Résultats").select().all();
+    // Préfiltre e-mail (n° 20) ; le contrôle exact reste ci-dessous.
+    const records = await base("Résultats").select({
+      filterByFormula: formuleContientEmail(coachEmail, "Email coach A", "Email coach B"),
+      fields: [
+        "Combattants + date ", "Date du combat", "Type de combat", "Statut",
+        "Email coach A", "Email coach B", "Boxeur A ", "Boxeur B",
+        "Score saisi par Coach A", "Score saisi par Coach B",
+      ],
+    }).all();
 
     const combatsATraiter = records
       .map((record) => {
@@ -2199,20 +2268,36 @@ function determinerIssueCombat(f, moi) {
 // determinerIssueCombat, comme pour getDashboardStats et getHistoriqueCombats.
 // Retourne Map<idBoxeur, { vicHitting, defHitting, nulsHitting, koHitting }>
 // pour les seuls boxeurs de idsBoxeurs. Rien n'est écrit dans Airtable.
+//
+// Lectures (n° 20) : seulement les fiches liées aux boxeurs demandés, par
+// identifiant, en suivant les liens inverses d'Airtable :
+//   Boxeurs « Demandedematch 7 » = inverse de « Mon boxeur »,
+//   Boxeurs « Demandedematch 8 » = inverse de « Boxeur adversaire »,
+//   Demandedematch « Résultats » = inverse de Résultats « Demande de match ».
+// Aucun filtre sur l'e-mail du coach : un boxeur garde l'historique de ses
+// combats même s'il change de coach.
 async function calculerStatsHittingParBoxeur(base, idsBoxeurs) {
   const stats = new Map();
   if (idsBoxeurs.size === 0) return stats;
 
-  const [resultats, demandes] = await Promise.all([
-    base("Résultats").select({
-      fields: [
-        "Demande de match",
-        "Résultat Coach A", "Résultat Coach B",
-        "Score Boxeur A", "Score Boxeur B",
-        "Type de victoire Coach A", "Type de victoire Coach B",
-      ],
-    }).all(),
-    base("Demandedematch").select({ fields: ["Mon boxeur", "Boxeur adversaire"] }).all(),
+  const fichesBoxeurs = await lireParIds(base, "Boxeurs", idsBoxeurs, ["Demandedematch 7", "Demandedematch 8"]);
+  const idsDemandes = new Set();
+  for (const boxeur of fichesBoxeurs) {
+    const f = boxeur.fields || {};
+    for (const id of [...(f["Demandedematch 7"] || []), ...(f["Demandedematch 8"] || [])]) idsDemandes.add(id);
+  }
+
+  const demandes = await lireParIds(base, "Demandedematch", idsDemandes, ["Mon boxeur", "Boxeur adversaire", "Résultats"]);
+  const idsResultats = new Set();
+  for (const demande of demandes) {
+    for (const id of ((demande.fields || {})["Résultats"] || [])) idsResultats.add(id);
+  }
+
+  const resultats = await lireParIds(base, "Résultats", idsResultats, [
+    "Demande de match",
+    "Résultat Coach A", "Résultat Coach B",
+    "Score Boxeur A", "Score Boxeur B",
+    "Type de victoire Coach A", "Type de victoire Coach B",
   ]);
 
   const boxeursParDemande = new Map();
@@ -2284,14 +2369,23 @@ exports.getDashboardStats = onRequest({
     // ── Effectif total de boxeurs du club (champ "Boxeurs 2" sur la table Coach) ──
     let totalBoxeurs = 0;
     let idsBoxeursClub = new Set();
+    // La fiche Coach vient d'authentifierCoach : plus de seconde lecture (n° 20).
     if (airtableCoachId) {
-      const coachRecord = await base("Coach").find(airtableCoachId);
-      const boxeursLies = coachRecord.fields["Boxeurs 2"];
+      const boxeursLies = (auth.coach.fields || {})["Boxeurs 2"];
       totalBoxeurs = Array.isArray(boxeursLies) ? boxeursLies.length : 0;
       idsBoxeursClub = new Set(Array.isArray(boxeursLies) ? boxeursLies : []);
     }
 
-    const records = await base("Résultats").select().all();
+    // Préfiltre e-mail (n° 20) ; le contrôle exact reste ci-dessous.
+    const records = await base("Résultats").select({
+      filterByFormula: formuleContientEmail(coachEmail, "Email coach A", "Email coach B"),
+      fields: [
+        "Email coach A", "Email coach B", "Boxeur A ", "Boxeur B",
+        "Résultat Coach A", "Résultat Coach B",
+        "Score Boxeur A", "Score Boxeur B",
+        "Type de victoire Coach A", "Type de victoire Coach B",
+      ],
+    }).all();
 
     const extractStr = (val) => Array.isArray(val) ? (val[0]?.name || val[0] || "") : (val || "");
 
@@ -2342,9 +2436,8 @@ exports.getDashboardStats = onRequest({
         const n = Number(val);
         return Number.isFinite(n) ? n : 0;
       };
-      const boxeursRecords = await base("Boxeurs").select({
-        fields: ["Victoires ", "Défaites ", "Nuls ", "KO "],
-      }).all();
+      // Seulement les boxeurs du club, par identifiant (n° 20)
+      const boxeursRecords = await lireParIds(base, "Boxeurs", idsBoxeursClub, ["Victoires ", "Défaites ", "Nuls ", "KO "]);
       for (const boxeur of boxeursRecords) {
         if (!idsBoxeursClub.has(boxeur.id)) continue;
         const f = boxeur.fields || {};
@@ -2411,18 +2504,21 @@ exports.getHistoriqueCombats = onRequest({
     const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
       .base(process.env.AIRTABLE_BASE_ID_SECURE);
 
-    // ── Effectif total de boxeurs validés du club ──
-      let totalBoxeurs = 0;
-    if (airtableCoachId) {
-      const boxeursRecords = await base("Boxeurs").select().all();
-      totalBoxeurs = boxeursRecords.filter((record) => {
-        const f = record.fields || {};
-        const coachIds = Array.isArray(f["Liaison vers Coach"]) ? f["Liaison vers Coach"] : [];
-        return coachIds.includes(airtableCoachId);
-      }).length;
-    }
+    // (n° 20) La lecture complète de Boxeurs qui calculait ici un « totalBoxeurs »
+    // est supprimée : ce total n'était pas renvoyé, et il valait toujours 0
+    // (la table Boxeurs n'a pas de champ « Liaison vers Coach »).
 
-    const records = await base("Résultats").select().all();
+    // Préfiltre e-mail (n° 20) ; le contrôle exact reste ci-dessous.
+    const records = await base("Résultats").select({
+      filterByFormula: formuleContientEmail(coachEmail, "Email coach A", "Email coach B"),
+      fields: [
+        "Email coach A", "Email coach B", "Combattants + date ", "Date du combat",
+        "Type de combat", "Statut",
+        "Résultat Coach A", "Résultat Coach B",
+        "Score Boxeur A", "Score Boxeur B",
+        "Type de victoire Coach A", "Type de victoire Coach B",
+      ],
+    }).all();
 
     const extractStr = (val) => Array.isArray(val) ? (val[0]?.name || val[0] || "") : (val || "");
 
@@ -2775,8 +2871,11 @@ exports.checkConflitBoxeur = onRequest({
     const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 })
       .base(process.env.AIRTABLE_BASE_ID_SECURE);
 
+    // Seulement les demandes envoyées par ce coach (préfiltre e-mail, n° 20) ;
+    // le contrôle exact reste ci-dessous.
     const records = await base("Demandedematch").select({
-      filterByFormula: `OR({Statut} = "En attente", {Statut} = "Accepté")`
+      filterByFormula: `AND(OR({Statut} = "En attente", {Statut} = "Accepté"), ${formuleContientEmail(coachEmail, "Email Coach 1")})`,
+      fields: ["Date souhaitée", "Email Coach 1", "Prénom de mon boxeur", "Nom de mon boxeur", "Statut"],
     }).all();
 
     let conflit = null;

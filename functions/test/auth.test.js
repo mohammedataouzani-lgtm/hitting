@@ -102,27 +102,86 @@ function resetTables() {
       { id: RESULTAT, fields: { "Email coach A": ["alice@club.fr"], "Email coach B": ["bob@club.fr"] } },
     ],
     "Boxeurs en attente": [
-      { id: ATTENTE_ALICE, fields: { "Liaison vers Coach": [COACH_ALICE] } },
+      { id: ATTENTE_ALICE, fields: { "Liaison vers Coach": [COACH_ALICE], "Statut de validation": "En attente" } },
     ],
   };
 }
 const calls = [];
 
-// Seule la recherche exacte du coach par e-mail est évaluée. Les préfiltres
-// FIND(...) renvoient toute la table : le code doit faire le contrôle exact lui-même.
+// Évaluation des formules Airtable, limitée à ce que le serveur écrit :
+// AND, OR, NOT, FIND, LOWER, TRIM, ARRAYJOIN, RECORD_ID, `=`, `&`.
+// ARRAYJOIN d'un lien vers Coach renvoie les e-mails, comme dans Airtable
+// (le champ principal de Coach est Email). Toute autre formule (dates…) n'est
+// pas évaluée : la table entière est renvoyée, le code doit alors faire le
+// contrôle exact lui-même. FIND ne fait qu'un préfiltre : il accepte aussi
+// « ba@club.fr » pour « a@club.fr ».
+class FormuleNonEvaluee extends Error {}
+function evaluerFormule(rec, s) {
+  let i = 0;
+  const ws = () => { while (i < s.length && /\s/.test(s[i])) i++; };
+  const texte = (v) => {
+    if (v && typeof v === "object" && "champ" in v) v = v.valeur;
+    if (Array.isArray(v)) return v.map((x) => (x && x.name) || x).join(", ");
+    if (v === undefined || v === null) return "";
+    return String(v);
+  };
+  const vrai = (v) => (typeof v === "object" && v !== null ? texte(v) !== "" : !!v);
+  const appliquer = (nom, args) => {
+    switch (nom) {
+      case "AND": return args.every(vrai);
+      case "OR": return args.some(vrai);
+      case "NOT": return !vrai(args[0]);
+      case "FIND": return texte(args[1]).indexOf(texte(args[0])) + 1;
+      case "LOWER": return texte(args[0]).toLowerCase();
+      case "TRIM": return texte(args[0]).trim();
+      case "RECORD_ID": return rec.id;
+      case "ARRAYJOIN": {
+        const v = args[0] && args[0].valeur;
+        const liste = Array.isArray(v) ? v : (v === undefined ? [] : [v]);
+        return liste.map((x) => { const c = (tables.Coach || []).find((r) => r.id === x); return c ? c.fields.Email || "" : x; }).join(", ");
+      }
+      default: throw new FormuleNonEvaluee(nom);
+    }
+  };
+  function primaire() {
+    ws();
+    if (s[i] === '"') {
+      i++; let v = "";
+      while (s[i] !== '"') { if (i >= s.length) throw new FormuleNonEvaluee("chaîne"); if (s[i] === "\\") i++; v += s[i++]; }
+      i++; return v;
+    }
+    if (s[i] === "{") { const j = s.indexOf("}", i); const champ = s.slice(i + 1, j); i = j + 1; return { champ, valeur: rec.fields[champ] }; }
+    const m = /^[A-Z_]+/.exec(s.slice(i));
+    if (!m) throw new FormuleNonEvaluee(s.slice(i, i + 12));
+    i += m[0].length; ws();
+    if (s[i] !== "(") throw new FormuleNonEvaluee(m[0]);
+    i++; ws();
+    const args = [];
+    if (s[i] !== ")") for (;;) { args.push(expression()); ws(); if (s[i] === ",") { i++; continue; } break; }
+    ws(); if (s[i] !== ")") throw new FormuleNonEvaluee(")");
+    i++;
+    return appliquer(m[0], args);
+  }
+  function concat() { let g = primaire(); ws(); while (s[i] === "&") { i++; g = texte(g) + texte(primaire()); ws(); } return g; }
+  function expression() { const g = concat(); ws(); if (s[i] === "=") { i++; return texte(g) === texte(concat()); } return g; }
+  const v = expression(); ws();
+  if (i !== s.length) throw new FormuleNonEvaluee("fin");
+  return vrai(v);
+}
 function matchFormula(rec, formula) {
   if (!formula) return true;
-  const m = formula.match(/^LOWER\(TRIM\(\{Email\}\)\) = "(.*)"$/);
-  if (m) return String(rec.fields.Email || "").trim().toLowerCase() === m[1];
-  return true;
+  try { return evaluerFormule(rec, formula); } catch (e) { if (e instanceof FormuleNonEvaluee) return true; throw e; }
 }
 
 function fakeBase(tableName) {
   const rows = () => tables[tableName] || [];
   return {
     select: (opts = {}) => ({
-      all: async () => { calls.push({ op: "select", table: tableName, opts }); return rows().filter((r) => matchFormula(r, opts.filterByFormula))
-        .slice(0, opts.maxRecords || 1e9).map((r) => ({ ...r, _rawJson: { createdTime: "2026-01-01" } })); },
+      all: async () => {
+        const lignes = rows().filter((r) => matchFormula(r, opts.filterByFormula)).slice(0, opts.maxRecords || 1e9);
+        calls.push({ op: "select", table: tableName, opts, lignes: lignes.length });
+        return lignes.map((r) => ({ ...r, _rawJson: { createdTime: "2026-01-01" } }));
+      },
     }),
     find: async (id) => {
       calls.push({ op: "find", table: tableName, id });
@@ -153,7 +212,7 @@ const mocks = {
   axios: {
     post: async (url, body) => { calls.push({ op: "axios.post", url, body }); return { data: { id: ID(98) } }; },
     patch: async (url, body) => { calls.push({ op: "axios.patch", url, body }); return { data: {} }; },
-    get: async () => ({ data: {} }),
+    get: async (url) => { calls.push({ op: "axios.get", url }); return { data: {} }; },
     delete: async (url) => { calls.push({ op: "axios.delete", url }); return {}; },
   },
   airtable: function Airtable() { return { base: () => fakeBase }; },
@@ -239,6 +298,26 @@ const consoleLog = console.log;
 const fns = require(path.join(__dirname, "..", "index.js"));
 const cacheFicheCoach = require(path.join(__dirname, "..", "cacheFicheCoach.js"));
 
+// Mesure avant/après de l'étape A5 (n° 20) : l'index.js d'avant A5 est relu
+// dans git et chargé avec les mêmes doublures. Sans git, la comparaison est
+// sautée (seules les vérifications « après » s'exécutent).
+const REF_AVANT_A5 = "ceff8d5";
+function chargerIndexAvantA5() {
+  try {
+    const src = require("child_process").execFileSync("git", ["show", `${REF_AVANT_A5}:functions/index.js`],
+      { cwd: __dirname, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    const fichier = path.join(__dirname, "..", "index.js");
+    const m = new Module(fichier, module);
+    m.filename = fichier;
+    m.paths = Module._nodeModulePaths(path.dirname(fichier));
+    m._compile(src, fichier);
+    return m.exports;
+  } catch (e) {
+    return null;
+  }
+}
+let moduleTeste = null; // null = index.js actuel
+
 async function call(fn, token, body = {}, entetes = {}, query = {}) {
   const res = {
     statusCode: 200, body: null, set() {},
@@ -249,7 +328,7 @@ async function call(fn, token, body = {}, entetes = {}, query = {}) {
   const req = { method: "POST", headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...entetes }, body, query };
   calls.length = 0;
   console.log = () => {};
-  try { await fns[fn](req, res); } finally { console.log = consoleLog; }
+  try { await (moduleTeste || fns)[fn](req, res); } finally { console.log = consoleLog; }
   return res;
 }
 
@@ -1000,6 +1079,114 @@ async function test(name, f) {
     assert.strictEqual(lecturesCoach(), 1);
   });
 
+  // --- A5 (n° 20) : lectures Airtable restreintes, mesure avant/après ---
+  // Volume : les données d'Alice + 60 lignes d'autres coachs par table.
+  const AUTRES = 60;
+  function peuplerVolume() {
+    tables.Coach.find((c) => c.id === COACH_ALICE).fields["Boxeurs 2"] = [BOX_ALICE];
+    const noms = { "Prénom de mon boxeur": "Jean Pierre", "Nom de mon boxeur": "Dupont", "Prénom du boxeur adversaire": "Karim", "Nom du boxeur adversaire": "Benali" };
+    // Demande envoyée par Alice, acceptée, avec un résultat
+    Object.assign(tables.Demandedematch[0].fields, {
+      ...noms, Statut: "Accepté", "Date souhaitée": "2026-12-20T18:00:00.000Z", "Type combat": "Gala",
+      "Affichage combat": "Dupont VS Benali", "Mon boxeur": [BOX_ALICE], "Boxeur adversaire": [BOX_BOB], "Résultats": [RESULTAT],
+    });
+    Object.assign(tables["Résultats"][0].fields, {
+      "Demande de match": [DEMANDE], "Date du combat": "2026-11-01", "Résultat Coach A": "Victoire", "Résultat Coach B": "Défaite",
+      "Type de victoire Coach A": "KO", "Boxeur A ": ["Dupont Jean Pierre"], "Boxeur B": ["Benali Karim"], "Combattants + date ": ["Dupont VS Benali"],
+    });
+    // Demande reçue par Alice, en attente
+    tables.Demandedematch.push({ id: ID(31), fields: { ...noms, "Email Coach 1": "bob@club.fr", "Email coach 2": "alice@club.fr", Statut: "En attente", "Date souhaitée": "2026-12-28T18:00:00.000Z" } });
+    // Combat livré par le boxeur d'Alice chez son ancien coach : il compte
+    // toujours dans ses statistiques Hitting
+    tables.Demandedematch.push({ id: ID(32), fields: { "Email Coach 1": "ancien@club.fr", "Email coach 2": "carole@club.fr", Statut: "Terminé", "Mon boxeur": [BOX_ALICE], "Boxeur adversaire": [BOX_CAROLE], "Résultats": [ID(41)] } });
+    tables["Résultats"].push({ id: ID(41), fields: { "Demande de match": [ID(32)], "Email coach A": ["ancien@club.fr"], "Email coach B": ["carole@club.fr"], "Résultat Coach A": "Victoire", "Résultat Coach B": "Défaite", "Date du combat": "2025-06-01" } });
+    Object.assign(tables.Boxeurs.find((b) => b.id === BOX_ALICE).fields, { "Demandedematch 7": [DEMANDE, ID(32)], "Victoires ": 3, "Défaites ": 1, "Nuls ": 0, "KO ": 1 });
+    tables.Boxeurs.find((b) => b.id === BOX_BOB).fields["Demandedematch 8"] = [DEMANDE];
+    tables.Boxeurs.find((b) => b.id === BOX_CAROLE).fields["Demandedematch 8"] = [ID(32)];
+    // Les autres coachs
+    const statuts = ["En attente", "Accepté", "Refusé"];
+    for (let n = 0; n < AUTRES; n++) {
+      const e1 = `autre${n}@club.fr`, e2 = `autre${n + 1}@club.fr`;
+      tables.Demandedematch.push({ id: ID(1000 + n), fields: { "Email Coach 1": e1, "Email coach 2": e2, Statut: statuts[n % 3], "Date souhaitée": "2026-12-20T18:00:00.000Z", "Prénom de mon boxeur": "Jean Pierre", "Nom de mon boxeur": "Dupont", "Prénom du boxeur adversaire": `B${n}`, "Nom du boxeur adversaire": "X" } });
+      tables["Résultats"].push({ id: ID(2000 + n), fields: { "Email coach A": [e1], "Email coach B": [e2], "Résultat Coach A": "Victoire", "Date du combat": "2026-10-01" } });
+      tables["Matchs possibles"].push({ id: ID(3000 + n), fields: { "Email coach 1": [e1], "Email coach 2": [e2], "Boxeur 1": [ID(4000 + n)], "Boxeur 2": [ID(4001 + n)], "Nom et prénom boxeur 1": `A${n}`, "Nom et prénom boxeur 2 ": `B${n}` } });
+      tables.Boxeurs.push({ id: ID(4000 + n), fields: { Coach: [ID(5000 + n)], "Prénom": `P${n}`, "Nom du boxeur": `N${n}`, "Victoires ": 1 } });
+      tables["Boxeurs en attente"].push({ id: ID(6000 + n), fields: { "Liaison vers Coach": [COACH_BOB], "Statut de validation": "En attente" } });
+    }
+  }
+  async function mesurer(module, fn, query = {}) {
+    resetTables();
+    peuplerVolume();
+    moduleTeste = module;
+    let r;
+    try { r = await call(fn, "tok-alice", {}, {}, query); } finally { moduleTeste = null; }
+    const lectures = calls.filter((c) => ["select", "find", "axios.get"].includes(c.op));
+    return {
+      r,
+      requetes: lectures.length,
+      lignes: lectures.reduce((n, c) => n + (c.op === "select" ? c.lignes : c.op === "find" ? 1 : 0), 0),
+      selects: calls.filter((c) => c.op === "select"),
+    };
+  }
+  const SCENARIOS = [
+    ["getDemandesMatch"], ["getNotifications"], ["getCombatsATraiter"], ["getDashboardStats"],
+    ["getHistoriqueCombats"], ["getEvenements"], ["getMatchsPossibles", { boxeurId: BOX_ALICE }],
+    ["checkConflitBoxeur", { nom: "Dupont", prenom: "Jean Pierre", date: "2026-12-20" }], ["getBoxeurs"],
+  ];
+  const indexAvant = chargerIndexAvantA5();
+  const mesures = [];
+  for (const [fn, query] of SCENARIOS) {
+    await test(`A5 : ${fn} → aucune table lue en entier${indexAvant ? ", réponse identique à avant A5, moins de lignes lues" : ""}`, async () => {
+      const apres = await mesurer(null, fn, query);
+      assert.strictEqual(apres.r.statusCode, 200, JSON.stringify(apres.r.body));
+      for (const s of apres.selects) {
+        assert.ok(s.opts.filterByFormula, `${fn} lit ${s.table} sans filtre`);
+      }
+      // Au plus les lignes d'Alice (+ la fiche Coach), aucune des 60 des autres coachs
+      assert.ok(apres.lignes <= 8, `${fn} : ${apres.lignes} lignes lues`);
+      if (!indexAvant) { mesures.push(`${fn.padEnd(22)} requêtes ${apres.requetes}, lignes ${apres.lignes} (avant : git indisponible)`); return; }
+      const avant = await mesurer(indexAvant, fn, query);
+      assert.strictEqual(avant.r.statusCode, 200);
+      assert.deepStrictEqual(apres.r.body, avant.r.body);
+      assert.ok(apres.lignes < avant.lignes, `${fn} : ${avant.lignes} → ${apres.lignes} lignes`);
+      assert.ok(apres.requetes <= avant.requetes, `${fn} : ${avant.requetes} → ${apres.requetes} requêtes`);
+      mesures.push(`${fn.padEnd(22)} requêtes ${String(avant.requetes).padStart(2)} → ${String(apres.requetes).padStart(2)}   lignes lues ${String(avant.lignes).padStart(3)} → ${String(apres.lignes).padStart(2)}`);
+    });
+  }
+  await test("A5 : statistiques Hitting → combats du boxeur chez son ancien coach toujours comptés", async () => {
+    const { r } = await mesurer(null, "getBoxeurs");
+    const b = r.body.boxeurs.find((x) => x.id === BOX_ALICE);
+    assert.ok(b, JSON.stringify(r.body));
+    assert.strictEqual(b.vicHitting, 2);
+    assert.strictEqual(b.koHitting, 1);
+    assert.strictEqual(b.defHitting, 0);
+  });
+  await test("A5 : lecture par identifiants → lots de 50, identifiants invalides jamais insérés", async () => {
+    resetTables();
+    const ids = [BOX_ALICE, 'rec") , TRUE()', ...Array.from({ length: 119 }, (_, k) => ID(7000 + k))];
+    tables.Coach.find((c) => c.id === COACH_ALICE).fields["Boxeurs 2"] = ids;
+    const r = await call("getDashboardStats", "tok-alice");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    const lots = calls.filter((c) => c.op === "select" && c.table === "Boxeurs");
+    assert.strictEqual(lots.length, 3);
+    for (const l of lots) {
+      assert.ok((l.opts.filterByFormula.match(/RECORD_ID\(\)/g) || []).length <= 50);
+      assert.ok(!l.opts.filterByFormula.includes("TRUE()"));
+    }
+  });
+  await test("A5 : getDashboardStats → plus de seconde lecture de la fiche Coach", async () => {
+    const r = await call("getDashboardStats", "tok-alice");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.strictEqual(calls.filter((c) => c.op === "find" && c.table === "Coach").length, 0);
+  });
+  await test("A5 : getBoxeurs → plus d'appel « test » préalable à Airtable", async () => {
+    const r = await call("getBoxeurs", "tok-alice");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.strictEqual(calls.filter((c) => c.op === "axios.get").length, 0);
+  });
+
+  console.log("\nMesure A5 (n° 20) — données d'Alice + " + AUTRES + " lignes d'autres coachs par table :");
+  console.log(mesures.map((m) => "  " + m).join("\n") + "\n");
   console.log(results.join("\n"));
   const echecs = results.filter((r) => r.startsWith("❌")).length;
   console.log(`\n${results.length - echecs}/${results.length} tests réussis`);
