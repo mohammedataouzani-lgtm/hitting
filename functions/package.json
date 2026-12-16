@@ -10,7 +10,7 @@
     "start": "npm run shell",
     "deploy": "firebase deploy --only functions",
     "logs": "firebase functions:log",
-    "test": "node test/auth.test.js && node test/photosPrivees.test.js && node test/rattrapageTelephones.test.js && node test/migrationDemandesCoach.test.js"
+    "test": "node test/auth.test.js && node test/photosPrivees.test.js && node test/rattrapageTelephones.test.js && node test/migrationDemandesCoach.test.js && node test/changerClubCoach.test.js"
   },
   "dependencies": {
     "airtable": "^0.12.2",
