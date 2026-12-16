@@ -896,11 +896,36 @@ async function test(name, f) {
     assert.strictEqual(r.body.code, "COACH_NON_INSCRIT");
     assert.strictEqual(evenementCree(), undefined);
   });
-  await test("addEvenement : coach inscrit et vérifié → 200, club tiré de son profil", async () => {
+  const avertiEvt = (evt) => calls.find((c) => c.op === "warn" && c.a[1] && c.a[1].event === evt);
+  await test("addEvenement : coach inscrit et vérifié → 200, club tiré de sa fiche Coach, clubId du client ignoré", async () => {
     firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr", clubId: CLUB_ALICE };
     const r = await call("addEvenement", "tok-alice", { ...evenement, clubId: CLUB_PIRATE });
     assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
     assert.deepStrictEqual(evenementCree().fields["Club organisateur"], [CLUB_ALICE]);
+    assert.ok(!avertiEvt("COACH_CLUB_DIVERGENT"), "même club : pas d'avertissement");
+  });
+  await test("addEvenement : club de la fiche Coach même si coaches/{uid}.clubId diffère (avertissement)", async () => {
+    firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr", clubId: CLUB_PIRATE };
+    const r = await call("addEvenement", "tok-alice", evenement);
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.deepStrictEqual(evenementCree().fields["Club organisateur"], [CLUB_ALICE]);
+    const avert = avertiEvt("COACH_CLUB_DIVERGENT").a[1];
+    assert.deepStrictEqual(avert, { event: "COACH_CLUB_DIVERGENT", uid: "uidAli", clubFiche: CLUB_ALICE, clubFirestore: CLUB_PIRATE });
+  });
+  await test("addEvenement : fiche Coach sans club → événement créé sans club organisateur", async () => {
+    firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr", clubId: CLUB_ALICE };
+    tables.Coach[0].fields.Club = [];
+    const r = await call("addEvenement", "tok-alice", evenement);
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.strictEqual(evenementCree().fields["Club organisateur"], undefined);
+  });
+  await test("addEvenement : coaches/{uid} présent mais aucune fiche Coach → 403 FICHE_COACH_ABSENTE, rien publié", async () => {
+    firestoreDocs["coaches/uidOrphan"] = { email: "orphan@club.fr", clubId: CLUB_LIBRE };
+    const r = await call("addEvenement", "tok-orphan", evenement);
+    assert.strictEqual(r.statusCode, 403, JSON.stringify(r.body));
+    assert.strictEqual(r.body.code, "FICHE_COACH_ABSENTE");
+    assert.strictEqual(evenementCree(), undefined);
+    assert.strictEqual(avertiEvt("FICHE_COACH_ABSENTE").a[1].uid, "uidOrp");
   });
   await test("addEvenement : profil coach mais e-mail non vérifié → 403, rien publié", async () => {
     firestoreDocs["coaches/uidCarole"] = { email: "carole@club.fr", clubId: ID(14) };

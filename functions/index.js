@@ -1199,15 +1199,14 @@ exports.addEvenement = onRequest({
     return res.status(204).send(""); 
   }
 
-  const authorizationHeader = req.headers.authorization;
-  if (!authorizationHeader || !authorizationHeader.startsWith("Bearer ")) return res.status(401).json({ error: "Non autorisé" });
-  
   try {
-    const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
-    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
-    const firebaseUID = decoded.uid;
+    // Jeton, e-mail vérifié et fiche Coach : authentifierCoach. Fiche facultative
+    // ici, pour garder le refus COACH_NON_INSCRIT quand coaches/{uid} manque.
+    const base = creerBaseAirtable();
+    const auth = await authentifierCoach(req, res, base, { ficheObligatoire: false });
+    if (!auth) return;
+    const firebaseUID = auth.uid;
 
-  
     const data = req.body.fields || req.body;
 
     // On récupère les valeurs avec un fallback (au cas où les clés varient)
@@ -1229,7 +1228,23 @@ exports.addEvenement = onRequest({
     // directement sur hitting.fr via getEvenementsPublics.
     const coachDoc = await admin.firestore().doc(`coaches/${firebaseUID}`).get();
     if (!coachDoc.exists) return res.status(403).json({ success: false, code: "COACH_NON_INSCRIT", error: "Seul un coach inscrit peut publier un événement." });
-    const clubId = coachDoc.data()?.clubId || null;
+    if (!auth.coach) {
+      logger.warn(`⚠️ Compte ${uidCourt(firebaseUID)}… sans fiche Coach`, {
+        event: "FICHE_COACH_ABSENTE", uid: uidCourt(firebaseUID), fonction: process.env.FUNCTION_TARGET || "inconnue",
+      });
+      return res.status(403).json({ success: false, code: "FICHE_COACH_ABSENTE", error: "Votre inscription n'est pas terminée. Contactez-nous pour la finaliser." });
+    }
+    // Club tiré de la fiche Coach Airtable, comme addBoxeurEnAttente ; le clubId
+    // de coaches/{uid} et celui éventuellement envoyé par l'app sont ignorés.
+    const clubsCoach = Array.isArray(auth.coach.fields["Club"]) ? auth.coach.fields["Club"] : [];
+    const clubId = clubsCoach[0] || null;
+    const clubIdFirestore = coachDoc.data()?.clubId || null;
+    if (clubIdFirestore !== clubId) {
+      // Divergence à corriger avec scripts/changerClubCoach.js
+      logger.warn(`⚠️ coaches/${uidCourt(firebaseUID)}… : clubId différent du club de la fiche Coach`, {
+        event: "COACH_CLUB_DIVERGENT", uid: uidCourt(firebaseUID), clubFiche: clubId, clubFirestore: clubIdFirestore,
+      });
+    }
 
     // Format et taille contrôlés avant toute écriture : 400, rien publié.
     const lecture = imagesRecues.lireImages({ affiche: afficheBase64 });
@@ -1250,8 +1265,6 @@ exports.addEvenement = onRequest({
       const schema = ["file", "content", "ph", "assets-library", "http", "https", "data"].includes(debut) ? debut : "autre";
       logger.warn("⚠️ addEvenement : adresse d'affiche ignorée (ancienne version de l'app)", { event: "AFFICHE_URL_IGNOREE", schema });
     }
-
-    const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 }).base(process.env.AIRTABLE_BASE_ID_SECURE);
 
     const fields = {
       "Nom événement": titre,
