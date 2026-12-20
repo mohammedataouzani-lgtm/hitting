@@ -2242,6 +2242,7 @@ const now = new Date();
 
 exports.markNotificationsSeen = onRequest({
   region: "europe-west9",
+  secrets: ["AIRTABLE_SECRET_KEY", "AIRTABLE_BASE_ID_SECURE"]
 }, async (req, res) => {
 
   res.set("Access-Control-Allow-Origin", "*");
@@ -2255,9 +2256,10 @@ exports.markNotificationsSeen = onRequest({
   }
 
   try {
-    const decoded = await admin.auth().verifyIdToken(authorizationHeader.split("Bearer ")[1]);
-    if (!(await emailEstVerifie(decoded))) return refuserEmailNonVerifie(res);
-    const uid = decoded.uid;
+    // Identité : jeton + fiche Coach Airtable (authentifierCoach), comme getNotifications.
+    const auth = await authentifierCoach(req, res, creerBaseAirtable());
+    if (!auth) return;
+    const uid = auth.uid;
 
     await admin.firestore().doc(`coaches/${uid}`).update({
       notificationsLastSeenAt: admin.firestore.Timestamp.now(),

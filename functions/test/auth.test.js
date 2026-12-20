@@ -293,7 +293,7 @@ const mocks = {
       },
     }), {
       FieldValue: { serverTimestamp: () => "horodatage-serveur", increment: (n) => ({ increment: n }) },
-      Timestamp: { fromMillis: (ms) => ({ toMillis: () => ms }) },
+      Timestamp: { fromMillis: (ms) => ({ toMillis: () => ms }), now: () => "horodatage-now" },
     }),
     storage: () => ({ bucket: () => ({ name: "b", file: (nom) => ({
       save: async (contenu, opts = {}) => { calls.push({ op: "storage.save", nom, contentType: (opts.metadata || {}).contentType, taille: contenu.length }); },
@@ -1214,6 +1214,41 @@ async function test(name, f) {
     const r = await appelA4("getNotifications", "tok-alice");
     assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
     assert.ok(calls.some((c) => c.op === "fs.get" && c.p === "coaches/uidAlice"));
+  });
+
+  // --- markNotificationsSeen : fiche Coach obligatoire (authentifierCoach) ---
+  // Comme le vrai Firestore, update() d'un document absent échoue (NOT_FOUND) :
+  // c'est ce qui donnait un 500 aux comptes sans fiche ni coaches/{uid}.
+  const appelMarkSeen = async (token) => {
+    const fsOrig = mocks["firebase-admin"].firestore;
+    const fsMock = fsOrig();
+    mocks["firebase-admin"].firestore = Object.assign(() => ({
+      ...fsMock,
+      doc: (p) => {
+        const ref = fsMock.doc(p);
+        return { ...ref, update: async (v) => {
+          if (!firestoreDocs[p]) { const e = new Error("5 NOT_FOUND: No document to update"); e.code = 5; throw e; }
+          return ref.update(v);
+        } };
+      },
+    }), fsOrig);
+    try { return await call("markNotificationsSeen", token); }
+    finally { mocks["firebase-admin"].firestore = fsOrig; }
+  };
+  await test("markNotificationsSeen : compte sans fiche Coach → 403 FICHE_COACH_ABSENTE (plus de 500), rien écrit", async () => {
+    firestoreDocs["coaches/uidOrphan"] = null;
+    const r = await appelMarkSeen("tok-orphan");
+    ficheAbsente(r);
+    assert.ok(!calls.some((c) => c.op === "fs.update"));
+    assert.strictEqual(averti("FICHE_COACH_ABSENTE").a[1].uid, "uidOrp");
+  });
+  await test("markNotificationsSeen : compte avec fiche → 200, notificationsLastSeenAt écrit dans coaches/{uid}", async () => {
+    firestoreDocs["coaches/uidAlice"] = { email: "alice@club.fr" };
+    const r = await appelMarkSeen("tok-alice");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.deepStrictEqual(r.body, { success: true });
+    const maj = calls.filter((c) => c.op === "fs.update");
+    assert.deepStrictEqual(maj, [{ op: "fs.update", p: "coaches/uidAlice", v: { notificationsLastSeenAt: "horodatage-now" } }]);
   });
 
   // --- Cache de la fiche Coach (60 s) ---
