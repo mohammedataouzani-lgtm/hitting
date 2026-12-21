@@ -84,6 +84,23 @@ function formatDateSouhaitee(isoString) {
 // ─────────────────────────────────────────────
 // BILAN BOTTOM SHEET
 // ─────────────────────────────────────────────
+
+// Croix de fermeture d'une feuille (modèle : choix du club, register.jsx) :
+// zone d'appui de 44 × 44, dans le coin haut droit, hors de la poignée.
+function CroixFermer({ onPress }) {
+  return (
+    <TouchableOpacity
+      onPress={onPress}
+      style={croix.zone}
+      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+      accessibilityRole="button"
+      accessibilityLabel="Fermer"
+    >
+      <Text style={croix.txt}>✕</Text>
+    </TouchableOpacity>
+  );
+}
+
 function BilanBottomSheet({ visible, onClose, stats }) {
   const translateY = useRef(new Animated.Value(BOTTOM_SHEET_MAX_HEIGHT)).current;
   // 85 % de l'écran, sans jamais passer sous la barre d'état ni l'encoche
@@ -135,6 +152,7 @@ function BilanBottomSheet({ visible, onClose, stats }) {
 
       <Animated.View style={[bs.sheet, { height: hauteurFeuille, transform: [{ translateY }] }]}>
         <View style={bs.handleRow} {...panResponder.panHandlers}><View style={bs.handle} /></View>
+        <CroixFermer onPress={close} />
 
         <ScrollView showsVerticalScrollIndicator={false} bounces={false} style={bs.scrollContent}>
           <Text style={bs.title}>Bilan saison</Text>
@@ -218,6 +236,7 @@ function EvenementDetailBottomSheet({ visible, onClose, eventInfo, onVoirEveneme
 
       <Animated.View style={[eds.sheet, { maxHeight: hauteurMax, transform: [{ translateY }] }]}>
         <View style={eds.handleRow} {...panResponder.panHandlers}><View style={eds.handle} /></View>
+        <CroixFermer onPress={close} />
         <ScrollView style={{ flexGrow: 0 }} bounces={false} showsVerticalScrollIndicator={false}>
           <EvenementDetailContenu
             eventInfo={eventInfo}
@@ -375,6 +394,7 @@ function DayEventsListModal({ visible, onClose, events, onVoirEvenements, onVoir
 
       <Animated.View style={[dl.sheet, { maxHeight: hauteurMax, transform: [{ translateY }] }]}>
         <View style={dl.handleRow} {...panResponder.panHandlers}><View style={dl.handle} /></View>
+        <CroixFermer onPress={close} />
 
         <ScrollView style={{ flexGrow: 0 }} bounces={false} showsVerticalScrollIndicator={false}>
         {evenementChoisi ? (
@@ -978,6 +998,11 @@ const styles = StyleSheet.create({
 });
 
 // ─── Styles Bilan Sheet ───────────────────────────────────────────────────────
+const croix = StyleSheet.create({
+  zone: { position: 'absolute', top: 4, right: 8, minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center', zIndex: 2 },
+  txt: { fontSize: 24, color: '#666' },
+});
+
 const bs = StyleSheet.create({
   overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.35)' },
   sheet: { position: 'absolute', bottom: 0, left: 0, right: 0, backgroundColor: '#FAFAFA', borderTopLeftRadius: 24, borderTopRightRadius: 24, shadowColor: '#000', shadowOffset: { width: 0, height: -3 }, shadowOpacity: 0.15, shadowRadius: 10, elevation: 20 },

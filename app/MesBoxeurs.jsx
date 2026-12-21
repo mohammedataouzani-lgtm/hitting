@@ -435,9 +435,27 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
     setKo("");
   };
 
-  const handleClose = () => {
+  // Fermeture sans question : après un envoi réussi, ou quand rien n'est saisi.
+  const fermerEtEffacer = () => {
     resetForm();
     onClose();
+  };
+
+  const saisieEnCours = () =>
+    [nom, prenom, dateNaissance, poids, numeroLicence, victoires, defaites, nuls, ko]
+      .some((v) => String(v || "").trim() !== "") ||
+    !!(sexe || niveau || categoriePoids || photoLicence || photoBoxeur);
+
+  // Croix, fond touchable et retour Android : confirmation si un champ est rempli.
+  const handleClose = () => {
+    if (!saisieEnCours()) {
+      fermerEtEffacer();
+      return;
+    }
+    Alert.alert("Abandonner la saisie ?", undefined, [
+      { text: "Continuer", style: "cancel" },
+      { text: "Abandonner", style: "destructive", onPress: fermerEtEffacer },
+    ]);
   };
 
   const validate = () => {
@@ -558,7 +576,7 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
           "Vos corrections ont été envoyées. Un administrateur va examiner à nouveau la demande.",
         );
         onResent && onResent();
-        handleClose();
+        fermerEtEffacer();
         return;
       }
 
@@ -586,7 +604,7 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
             : "https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=150&h=150&fit=crop&crop=face",
       });
 
-      handleClose();
+      fermerEtEffacer();
     } catch (error) {
       const aborted = error?.name === "AbortError";
       console.error(

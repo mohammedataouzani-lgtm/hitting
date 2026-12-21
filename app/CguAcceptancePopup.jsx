@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Modal, View, Text, TouchableOpacity, StyleSheet, ScrollView } from 'react-native';
+import { Modal, View, Text, TouchableOpacity, StyleSheet, ScrollView, Alert } from 'react-native';
 
 const SECTIONS = [
   {
@@ -65,6 +65,14 @@ const SECTIONS = [
 export default function CguAcceptancePopup({ visible, onAccept, onRefuse, navigation }) {
   const [scrolledToBottom, setScrolledToBottom] = useState(false);
 
+  // Bouton retour d'Android : « Quitter » fait exactement comme « Refuser ».
+  const handleRetour = () => {
+    Alert.alert("Quitter l'inscription ?", undefined, [
+      { text: 'Continuer', style: 'cancel' },
+      { text: 'Quitter', style: 'destructive', onPress: onRefuse },
+    ]);
+  };
+
   const handleScroll = ({ nativeEvent }) => {
     const { layoutMeasurement, contentOffset, contentSize } = nativeEvent;
     const isCloseToBottom =
@@ -73,7 +81,7 @@ export default function CguAcceptancePopup({ visible, onAccept, onRefuse, naviga
   };
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={() => {}}>
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={handleRetour}>
       <View style={styles.overlay}>
         <View style={styles.card}>
           <Text style={styles.title}>Conditions générales d'utilisation</Text>

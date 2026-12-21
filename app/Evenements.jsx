@@ -64,6 +64,22 @@ function EventCard({ event, onPress }) {
 // ─────────────────────────────────────────────
 // BOTTOM SHEET DÉTAILS
 // ─────────────────────────────────────────────
+// Croix de fermeture d'une feuille (modèle : choix du club, register.jsx) :
+// zone d'appui de 44 × 44, dans le coin haut droit, hors de la poignée.
+function CroixFermer({ onPress }) {
+  return (
+    <TouchableOpacity
+      onPress={onPress}
+      style={croix.zone}
+      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+      accessibilityRole="button"
+      accessibilityLabel="Fermer"
+    >
+      <Text style={croix.txt}>✕</Text>
+    </TouchableOpacity>
+  );
+}
+
 function EventDetailsBottomSheet({ visible, event, onClose }) {
   const translateY = useRef(new Animated.Value(BOTTOM_SHEET_MAX_HEIGHT)).current;
 
@@ -91,6 +107,7 @@ function EventDetailsBottomSheet({ visible, event, onClose }) {
       </TouchableWithoutFeedback>
       <Animated.View style={[bs.sheet, { height: BOTTOM_SHEET_MAX_HEIGHT, transform: [{ translateY }] }]}>
         <View style={bs.handleRow} {...panResponder.panHandlers}><View style={bs.handle} /></View>
+        <CroixFermer onPress={close} />
         <ScrollView showsVerticalScrollIndicator={false} bounces={false} contentContainerStyle={bs.scrollContent}>
           {(event.affiche || event.photo) ? (
             <View style={bs.posterContainer}>
@@ -558,6 +575,11 @@ const styles = StyleSheet.create({
   dateTxtPast: { color: '#616161' },
   statusBadgePast: { backgroundColor: '#E0E0E0' },
   statusTextPast: { color: '#616161' },
+});
+
+const croix = StyleSheet.create({
+  zone: { position: 'absolute', top: 4, right: 8, minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center', zIndex: 2 },
+  txt: { fontSize: 24, color: '#666' },
 });
 
 const bs = StyleSheet.create({

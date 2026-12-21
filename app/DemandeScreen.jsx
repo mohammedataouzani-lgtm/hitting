@@ -18,6 +18,22 @@ const SAFE_AREA_TOP = Platform.OS === 'ios' ? 44 : (StatusBar.currentHeight ?? 2
 // ─────────────────────────────────────────────
 // BOTTOM SHEET INFOS ADVERSAIRE
 // ─────────────────────────────────────────────
+// Croix de fermeture d'une feuille (modèle : choix du club, register.jsx) :
+// zone d'appui de 44 × 44, dans le coin haut droit, hors de la poignée.
+function CroixFermer({ onPress }) {
+  return (
+    <TouchableOpacity
+      onPress={onPress}
+      style={croix.zone}
+      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+      accessibilityRole="button"
+      accessibilityLabel="Fermer"
+    >
+      <Text style={croix.txt}>✕</Text>
+    </TouchableOpacity>
+  );
+}
+
 function AdversaireSheet({ visible, match, boxer, onClose, onDemandePress }) {
   const translateY = useRef(new Animated.Value(SHEET_HEIGHT)).current;
   const backdropAnim = useRef(new Animated.Value(0)).current;
@@ -57,6 +73,7 @@ function AdversaireSheet({ visible, match, boxer, onClose, onDemandePress }) {
 
       <Animated.View style={[s.sheet, { transform: [{ translateY }] }]}>
         <View style={s.handleZone} {...panResponder.panHandlers}><View style={s.handleBar} /></View>
+        <CroixFermer onPress={close} />
 
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={s.sheetBody}>
           <View style={s.vsRow}>
@@ -344,6 +361,11 @@ function InfoRow({ icon, label, value }) {
 export { AdversaireSheet, FormulaireDemande };
 
 // ─── Styles Sheet ─────────────────────────────
+const croix = StyleSheet.create({
+  zone: { position: 'absolute', top: 4, right: 8, minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center', zIndex: 2 },
+  txt: { fontSize: 24, color: '#666' },
+});
+
 const s = StyleSheet.create({
   backdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.5)' },
   sheet: { position: 'absolute', bottom: 0, left: 0, right: 0, height: SHEET_HEIGHT, backgroundColor: '#fff', borderTopLeftRadius: 24, borderTopRightRadius: 24, shadowColor: '#000', shadowOffset: { width: 0, height: -4 }, shadowOpacity: 0.15, shadowRadius: 20, elevation: 20 },
