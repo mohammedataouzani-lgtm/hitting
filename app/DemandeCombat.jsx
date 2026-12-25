@@ -16,6 +16,7 @@ import {
 import { getAuth } from 'firebase/auth';
 import { getFirestore, doc, getDoc } from 'firebase/firestore';
 import DateTimePicker from '@react-native-community/datetimepicker';
+import { nomsPourEnvoi } from './utils/boxeur';
 
 export default function DemandeCombatScreen({ navigation, route }) {
   const { boxer, adversaire, dateSouhaitee: dateSouhaiteeParam } = route.params || {};
@@ -90,21 +91,44 @@ export default function DemandeCombatScreen({ navigation, route }) {
       const idToken = await auth.currentUser.getIdToken();
       const dateStr = toLocalDateStr(dateSouhaitee);
 
-      const boxerNomParts = (boxer.nom || '').trim().split(' ');
-      const boxerPrenomSplit = boxerNomParts[0] || '';
-      const boxerNomSplit = boxerNomParts.slice(1).join(' ') || boxerNomParts[0] || '';
+      // Prénom et nom de mon boxeur tels que le serveur les a renvoyés :
+      // jamais redécoupés (un prénom composé serait coupé au premier espace).
+      const { prenom: prenomMonBoxeur, nom: nomMonBoxeur } = nomsPourEnvoi(boxer);
 
-      const conflitResponse = await fetch(
-        `https://europe-west9-hitting-23de9.cloudfunctions.net/checkConflitBoxeur?nom=${encodeURIComponent(boxerNomSplit)}&prenom=${encodeURIComponent(boxerPrenomSplit)}&date=${dateStr}`,
-        { headers: { 'Authorization': `Bearer ${idToken}` } }
-      );
-      const conflitData = await conflitResponse.json();
+      // Contrôle de conflit : le serveur exige prénom ET nom. S'il manque l'un
+      // des deux, ou si le serveur ne confirme pas avoir fait le contrôle
+      // (success absent : 400, 403, 500…), on prévient le coach au lieu de
+      // passer le contrôle sous silence.
+      let conflitData = null;
+      if (prenomMonBoxeur && nomMonBoxeur) {
+        const conflitResponse = await fetch(
+          `https://europe-west9-hitting-23de9.cloudfunctions.net/checkConflitBoxeur?nom=${encodeURIComponent(nomMonBoxeur)}&prenom=${encodeURIComponent(prenomMonBoxeur)}&date=${dateStr}`,
+          { headers: { 'Authorization': `Bearer ${idToken}` } }
+        );
+        let corps = null;
+        try { corps = await conflitResponse.json(); } catch (_) { /* réponse non JSON */ }
+        if (conflitResponse.ok && corps && corps.success) conflitData = corps;
+      }
 
-      if (conflitData.conflit === 'confirme') {
+      if (!conflitData) {
+        const confirmer = await new Promise((resolve) => {
+          Alert.alert(
+            "Vérification impossible",
+            !prenomMonBoxeur || !nomMonBoxeur
+              ? `La fiche de ${boxer.nom || 'ce boxeur'} n'a pas de prénom ou pas de nom : impossible de vérifier s'il a déjà un combat ou une demande le ${formatDate(dateSouhaitee)}. Complétez sa fiche, ou envoyez quand même.`
+              : `Impossible de vérifier si ${boxer.nom} a déjà un combat ou une demande le ${formatDate(dateSouhaitee)}. Réessayez plus tard, ou envoyez quand même.`,
+            [
+              { text: "Annuler", style: "cancel", onPress: () => resolve(false) },
+              { text: "Envoyer quand même", style: "destructive", onPress: () => resolve(true) },
+            ]
+          );
+        });
+        if (!confirmer) { setLoading(false); return; }
+      } else if (conflitData.conflit === 'confirme') {
         const confirmer = await new Promise((resolve) => {
           Alert.alert(
             "⚠️ Combat déjà confirmé",
-            `${boxer.prenom} ${boxer.nom} a déjà un combat confirmé le ${formatDate(dateSouhaitee)}. Voulez-vous vraiment envoyer cette demande ?`,
+            `${boxer.nom} a déjà un combat confirmé le ${formatDate(dateSouhaitee)}. Voulez-vous vraiment envoyer cette demande ?`,
             [
               { text: "Annuler", style: "cancel", onPress: () => resolve(false) },
               { text: "Continuer quand même", style: "destructive", onPress: () => resolve(true) },
@@ -116,7 +140,7 @@ export default function DemandeCombatScreen({ navigation, route }) {
         const confirmer = await new Promise((resolve) => {
           Alert.alert(
             "Demande déjà en attente",
-            `${boxer.prenom} ${boxer.nom} a déjà une demande en attente pour le ${formatDate(dateSouhaitee)}. Continuer quand même ?`,
+            `${boxer.nom} a déjà une demande en attente pour le ${formatDate(dateSouhaitee)}. Continuer quand même ?`,
             [
               { text: "Annuler", style: "cancel", onPress: () => resolve(false) },
               { text: "Continuer", onPress: () => resolve(true) },
@@ -140,8 +164,8 @@ export default function DemandeCombatScreen({ navigation, route }) {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            nomBoxeur: boxerNomSplit,
-            prenomBoxeur: boxerPrenomSplit,
+            nomBoxeur: nomMonBoxeur,
+            prenomBoxeur: prenomMonBoxeur,
             nomAdversaire,
             prenomAdversaire,
             dateSouhaitee: dateStr,
@@ -165,7 +189,7 @@ export default function DemandeCombatScreen({ navigation, route }) {
       if (data.success) {
         Alert.alert(
           "Demande envoyée ! 🥊",
-          `Votre demande de combat entre ${boxer.prenom} ${boxer.nom} et ${adversaire.adversaireNom} a bien été transmise au coach adverse.`,
+          `Votre demande de combat entre ${boxer.nom} et ${adversaire.adversaireNom} a bien été transmise au coach adverse.`,
           [{ text: "Super !", onPress: () => navigation.pop(2) }]
         );
       } else {
@@ -198,7 +222,7 @@ export default function DemandeCombatScreen({ navigation, route }) {
             style={styles.avatar}
           />
           <Text style={styles.boxerName} numberOfLines={2}>
-            {boxer.prenom} {boxer.nom}
+            {boxer.nom}
           </Text>
           <View style={styles.statsMiniRow}>
             {[{ l: 'VIC.', v: boxer.vic }, { l: 'DEF.', v: boxer.def }, { l: 'NULS', v: boxer.nuls }, { l: 'K.O', v: boxer.ko }].map(({ l, v }) => (

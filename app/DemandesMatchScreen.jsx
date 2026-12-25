@@ -34,7 +34,7 @@ function statutBadgeStyle(statut) {
     case 'Refusé':
       return { bg: '#FFEBEE', color: '#C62828', label: '❌ Refusé' };
     default:
-      return { bg: '#FFF8E1', color: '#F9A825', label: '🟡 En attente' };
+      return { bg: '#FFF3D1', color: '#8A5A00', label: '🟡 En attente' }; // attente (design system), 5,36:1
   }
 }
 
@@ -416,7 +416,7 @@ const s = StyleSheet.create({
   cardTitle: { fontSize: 15, fontWeight: '800', color: '#111', flex: 1, lineHeight: 20 },
   cardVs: { color: '#AAA', fontWeight: '600' },
   badge: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8 },
-  badgeTxt: { fontSize: 11, fontWeight: '800' },
+  badgeTxt: { fontSize: 12, fontWeight: '800' },
 
   cardInfoRow: {
     flexDirection: 'row',

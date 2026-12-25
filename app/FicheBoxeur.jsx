@@ -8,6 +8,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { getAuth } from 'firebase/auth';
 import * as ImagePicker from 'expo-image-picker';
 import useHauteurFeuille from './components/useHauteurFeuille';
+import { nomsDuBoxeur, nomsPourEnvoi } from './utils/boxeur';
 
 const { width, height } = Dimensions.get('window');
 const SHEET_HEIGHT = height * 0.85;
@@ -33,9 +34,11 @@ export function EditBoxeurSheet({ visible, onClose, boxer, onSave }) {
 
   React.useEffect(() => {
     if (boxer && visible) {
-      const parts = boxer.nom.split(' ');
-      setPrenom(parts[0] || '');
-      setNom(parts.slice(1).join(' ') || '');
+      // Prénom et nom tels que le serveur les a renvoyés : jamais redécoupés
+      // (un prénom composé serait coupé au premier espace).
+      const noms = nomsPourEnvoi(boxer);
+      setPrenom(noms.prenom);
+      setNom(noms.nom);
       setVictoires(String(boxer.vic ?? ''));
       setDefaites(String(boxer.def ?? ''));
       setNuls(String(boxer.nuls ?? ''));
@@ -72,6 +75,7 @@ export function EditBoxeurSheet({ visible, onClose, boxer, onSave }) {
     const e = validate();
     if (Object.keys(e).length > 0) { setErrors(e); return; }
     setLoading(true);
+    const noms = nomsDuBoxeur(prenom, nom);
     try {
       const auth = getAuth();
       const idToken = await auth.currentUser.getIdToken();
@@ -79,7 +83,7 @@ export function EditBoxeurSheet({ visible, onClose, boxer, onSave }) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${idToken}` },
         body: JSON.stringify({
-          boxeurId: boxer.id, nom, prenom,
+          boxeurId: boxer.id, nom: noms.nomFamille, prenom: noms.prenom,
           victoires: victoires ? parseInt(victoires) : 0,
           defaites: defaites ? parseInt(defaites) : 0,
           nuls: nuls ? parseInt(nuls) : 0,
@@ -90,7 +94,7 @@ export function EditBoxeurSheet({ visible, onClose, boxer, onSave }) {
       if (!response.ok) throw new Error('Erreur serveur');
       onSave({
         ...boxer,
-        nom: `${prenom} ${nom}`,
+        ...noms, // prenom, nomFamille et nom complet affiché
         vic: victoires ? parseInt(victoires) : boxer.vic,
         def: defaites ? parseInt(defaites) : boxer.def,
         nuls: nuls ? parseInt(nuls) : boxer.nuls,
@@ -152,12 +156,12 @@ export function EditBoxeurSheet({ visible, onClose, boxer, onSave }) {
             <View style={es.row}>
               <View style={{ flex: 1 }}>
                 <Text style={es.fieldLabel}>Nom *</Text>
-                <TextInput style={[es.input, errors.nom && es.inputError]} placeholder="Dupont" placeholderTextColor="#C0C0C0" value={nom} onChangeText={(v) => { setNom(v); setErrors(p => ({ ...p, nom: false })); }} />
+                <TextInput style={[es.input, errors.nom && es.inputError]} placeholder="DUPONT" placeholderTextColor="#C0C0C0" value={nom} autoCapitalize="characters" onChangeText={(v) => { setNom(v); setErrors(p => ({ ...p, nom: false })); }} />
               </View>
               <View style={{ width: 12 }} />
               <View style={{ flex: 1 }}>
                 <Text style={es.fieldLabel}>Prénom *</Text>
-                <TextInput style={[es.input, errors.prenom && es.inputError]} placeholder="Jean" placeholderTextColor="#C0C0C0" value={prenom} onChangeText={(v) => { setPrenom(v); setErrors(p => ({ ...p, prenom: false })); }} />
+                <TextInput style={[es.input, errors.prenom && es.inputError]} placeholder="Jean" placeholderTextColor="#C0C0C0" value={prenom} autoCapitalize="words" onChangeText={(v) => { setPrenom(v); setErrors(p => ({ ...p, prenom: false })); }} />
               </View>
             </View>
 

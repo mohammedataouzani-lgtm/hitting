@@ -12,6 +12,7 @@ import DateTimePicker from "@react-native-community/datetimepicker";
 import { useFocusEffect } from "@react-navigation/native";
 import { EditBoxeurSheet } from "./FicheBoxeur";
 import useHauteurFeuille from "./components/useHauteurFeuille";
+import { nomsDuBoxeur } from "./utils/boxeur";
 import {
   View,
   Text,
@@ -96,32 +97,20 @@ function BoxerCard({ boxer, onEdit, onPress, onResume }) {
           borderLeftColor: boxer.refuse
             ? "#E53935"
             : boxer.enAttente
-              ? "#BDBDBD"
+              ? "#8A5A00" // attente (design system)
               : borderColor,
         },
-        boxer.enAttente && { opacity: 0.5 }, // ✅ grisé si en attente
+        // En attente : plus d'opacité sur la carte (texte illisible) ; l'état
+        // est porté par la pastille « En attente » et le bord gauche.
       ]}
     >
       <Image source={{ uri: boxer.avatar }} style={s.avatar} />
       <View style={s.cardInfo}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Text style={s.cardName}>{boxer.nom}</Text>
-          {boxer.enAttente && ( // ✅ badge
-            <View
-              style={{
-                backgroundColor: "#FFF8E1",
-                borderRadius: 6,
-                paddingHorizontal: 6,
-                paddingVertical: 2,
-                borderWidth: 1,
-                borderColor: "#F9A825",
-              }}
-            >
-              <Text
-                style={{ fontSize: 10, fontWeight: "700", color: "#F9A825" }}
-              >
-                En attente
-              </Text>
+          {boxer.enAttente && (
+            <View style={s.attenteBadge}>
+              <Text style={s.attenteBadgeTxt}>En attente</Text>
             </View>
           )}
           {boxer.refuse && (
@@ -528,6 +517,8 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
       const clubName = coachData.clubName;
       const coachEmail = coachData.email;
       console.log(`④ [handleSubmit] coach OK, appel de ${endpoint}…`);
+      // Prénom mis en forme et nom en majuscules, comme à l'affichage
+      const nomsEnvoyes = nomsDuBoxeur(prenom, nom);
 
       const response = await fetch(
         `https://europe-west9-hitting-23de9.cloudfunctions.net/${endpoint}`,
@@ -540,8 +531,8 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
           },
           body: JSON.stringify({
             ...(modeRenvoi ? { boxeurId: boxeurARenvoyer.id } : {}),
-            nom,
-            prenom,
+            nom: nomsEnvoyes.nomFamille,
+            prenom: nomsEnvoyes.prenom,
             dateNaissance,
             sexe,
             categorie: sexe === "Homme" ? "Seniors H" : "Seniors F",
@@ -587,7 +578,8 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
 
       onAdd({
         id: Date.now().toString(),
-        nom: `${prenom} ${nom}`,
+        // prenom, nomFamille et nom complet affiché : jamais redécoupés
+        ...nomsDuBoxeur(prenom, nom),
         sexe: sexe === "Homme" ? "H" : "F",
         categorie: sexe === "Homme" ? "Seniors H" : "Seniors F",
         poids: categoriePoids || "Non défini",
@@ -719,6 +711,7 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
   placeholderTextColor="#C0C0C0"
   value={prenom}
   onChangeText={(v) => { setPrenom(v); setErrors((p) => ({ ...p, prenom: false })); }}
+  autoCapitalize="words"
   ref={prenomRef}
   returnKeyType="next"
   onSubmitEditing={() => nomRef.current?.focus()}
@@ -729,10 +722,11 @@ function AddBoxeurSheet({ visible, onClose, onAdd, boxeurARenvoyer, onResent }) 
                 <Text style={s.fieldLabel}>Nom *</Text>
                 <TextInput
                   style={[s.input, errors.nom && s.inputError]}
-                  placeholder="Dupont"
+                  placeholder="DUPONT"
                   placeholderTextColor="#C0C0C0"
                   value={nom}
                onChangeText={(v) => { setNom(v); setErrors((p) => ({ ...p, nom: false })); }}
+ autoCapitalize="characters"
  ref={nomRef}
  returnKeyType="next"
  onSubmitEditing={() => numeroLicenceRef.current?.focus()}
@@ -1048,9 +1042,19 @@ React.useEffect(() => {
   fetchBoxeurs();
 }, []);
 
-  const fetchBoxeurs = async () => {
-    setLoadError(null);
-    setLoading(true);
+  // Un seul chargement à la fois (premier affichage, « Réessayer », retour sur l'écran).
+  const chargementEnCours = useRef(false);
+
+  // discret : rechargement au retour sur l'écran. Pas d'écran de chargement
+  // (la liste, les filtres, la recherche et le défilement restent en place) ;
+  // en cas d'échec, la liste affichée est gardée telle quelle.
+  const fetchBoxeurs = async ({ discret = false } = {}) => {
+    if (chargementEnCours.current) return;
+    chargementEnCours.current = true;
+    if (!discret) {
+      setLoadError(null);
+      setLoading(true);
+    }
     const t0 = Date.now();
 
     // Filet de sécurité : si le fetch getBoxeurs se fige (réseau mobile
@@ -1108,7 +1112,8 @@ React.useEffect(() => {
       if (data.success) {
         const mapped = data.boxeurs.map((b) => ({
           id: b.id,
-          nom: `${b.prenom} ${b.nom}`,
+          // prenom et nomFamille gardés séparés ; nom = nom complet affiché
+          ...nomsDuBoxeur(b.prenom, b.nom),
           sexe: b.sexe === "Femme" ? "F" : "H",
           categorie: b.categorie || "",
           poids: b.categoriePoids || "",
@@ -1137,6 +1142,7 @@ React.useEffect(() => {
               : "https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=150&h=150&fit=crop&crop=face"),
         }));
         setBoxeurs(mapped);
+        setLoadError(null);
         console.log(`✅ [fetchBoxeurs] terminé en ${Date.now() - t0} ms`);
       } else {
         throw new Error(data.error || "getBoxeurs: success = false");
@@ -1149,16 +1155,44 @@ React.useEffect(() => {
           ? "requête interrompue (timeout réseau 12 s)"
           : error?.message || error,
       );
-      setLoadError(
-        aborted
-          ? "Impossible de charger le formulaire, réessayez."
-          : "Impossible de charger vos boxeurs, réessayez.",
-      );
+      // Rechargement discret : on garde la liste affichée, sans écran d'erreur.
+      if (!discret) {
+        setLoadError(
+          aborted
+            ? "Impossible de charger le formulaire, réessayez."
+            : "Impossible de charger vos boxeurs, réessayez.",
+        );
+      }
     } finally {
       clearTimeout(timeoutId);
-      setLoading(false);
+      chargementEnCours.current = false;
+      if (!discret) setLoading(false);
     }
   };
+
+  // Retour sur l'écran (après la fiche d'un boxeur, par exemple) : la liste est
+  // rechargée discrètement, pour ne pas préremplir une modification avec des
+  // valeurs périmées. Pas au premier affichage (déjà chargé ci-dessus), ni
+  // pendant qu'une feuille d'ajout, de correction ou de modification est
+  // ouverte. Les états sont lus dans une ref : le rechargement n'a lieu qu'au
+  // retour sur l'écran, jamais quand une feuille s'ouvre ou se ferme.
+  const etatEcran = useRef({});
+  etatEcran.current = {
+    fetchBoxeurs,
+    feuilleOuverte:
+      sheetVisible || editSheetVisible || !!boxeurARenvoyer || !!route.params?.openAddSheet,
+  };
+  const premierFocus = useRef(true);
+  useFocusEffect(
+    useCallback(() => {
+      if (premierFocus.current) {
+        premierFocus.current = false;
+        return;
+      }
+      if (etatEcran.current.feuilleOuverte) return;
+      etatEcran.current.fetchBoxeurs({ discret: true });
+    }, []),
+  );
 
   const categoriesPoidsDisponibles = [
     ...new Set(boxeurs.map((b) => b.poids).filter(Boolean)),
@@ -1477,9 +1511,9 @@ const s = StyleSheet.create({
   statItem: { alignItems: "center" },
   statVal: { fontSize: 17, fontWeight: "900", color: "#111", lineHeight: 20 },
   statLbl: {
-    fontSize: 9,
+    fontSize: 12,
     fontWeight: "600",
-    color: "#AAA",
+    color: "#757575", // 4,61:1 sur blanc
     letterSpacing: 0.5,
     marginTop: 1,
   },
@@ -1744,6 +1778,16 @@ const s = StyleSheet.create({
     fontSize: 13,
     fontWeight: "600",
   },
+  // Fiche en attente de validation : couleurs « attente » du design system (5,36:1)
+  attenteBadge: {
+    backgroundColor: "#FFF3D1",
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderWidth: 1,
+    borderColor: "#8A5A00",
+  },
+  attenteBadgeTxt: { fontSize: 12, fontWeight: "700", color: "#8A5A00" },
   // Fiche refusée : badge et motif sur la carte, bandeau dans le formulaire
   refuseBadge: {
     backgroundColor: "#FFEBEE",

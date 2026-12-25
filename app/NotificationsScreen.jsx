@@ -36,7 +36,7 @@ function DemandeNotifCard({ demande, onPress }) {
       </View>
       <View style={s.notifTextWrap}>
         <Text style={s.notifTitle}>
-          {isRecue ? 'Demande reçue' : 'Demande envoyée'} <Text style={[s.notifStatutTag, isAcceptee && s.notifStatutTagAccepte]}>· {isAcceptee ? 'Accepté' : 'En attente'}</Text>
+          {isRecue ? 'Demande reçue' : 'Demande envoyée'} · <Text style={[s.notifStatutTag, isAcceptee && s.notifStatutTagAccepte]}>{isAcceptee ? 'Accepté' : ' En attente '}</Text>
         </Text>
         <Text style={s.notifSubtitle} numberOfLines={1}>
           {demande.prenomBoxeur} {demande.nomBoxeur} <Text style={s.notifVs}>vs</Text> {demande.prenomAdversaire} {demande.nomAdversaire}
@@ -521,8 +521,9 @@ const s = StyleSheet.create({
   notifIcon: { fontSize: 20 },
   notifTextWrap: { flex: 1 },
   notifTitle: { fontSize: 14, fontWeight: '800', color: '#111', marginBottom: 2 },
-  notifStatutTag: { fontSize: 12, fontWeight: '600', color: '#F9A825' },
-notifStatutTagAccepte: { color: '#2E7D32' },
+  // « En attente » : couleurs « attente » du design system (5,36:1) ; « Accepté » sans fond
+  notifStatutTag: { fontSize: 12, fontWeight: '600', color: '#8A5A00', backgroundColor: '#FFF3D1' },
+notifStatutTagAccepte: { color: '#2E7D32', backgroundColor: 'transparent' },
   notifSubtitle: { fontSize: 13, color: '#888', fontWeight: '500' },
   notifVs: { color: '#bbb', fontWeight: '600' },
   notifChevron: { fontSize: 24, color: '#C7C7CC', fontWeight: '300', marginLeft: 8 },
