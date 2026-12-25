@@ -27,6 +27,7 @@ import * as Application from 'expo-application';
 import * as Updates from 'expo-updates';
 
 const EMAIL_CONTACT = 'hitting.contact@gmail.com';
+const TELEPHONE_CONTACT = '07 49 36 84 62';
 
 export default function ProfilScreen({ navigation }) {
   const { refreshNotifCount } = useNotifications();
@@ -192,6 +193,18 @@ const channel = Updates.channel ?? '—';
     );
   };
 
+  // Encadré « Contact » : si rien ne peut ouvrir le lien, on affiche la valeur à copier
+  const ouvrirContact = async (url, titreEchec, valeur) => {
+    try {
+      await Linking.openURL(url);
+    } catch (error) {
+      Alert.alert(titreEchec, valeur, [
+        { text: 'Fermer', style: 'cancel' },
+        { text: 'Copier', onPress: () => Clipboard.setStringAsync(valeur) },
+      ]);
+    }
+  };
+
   React.useEffect(() => {
     if (loadingAuth) return;
     if (!user) {
@@ -317,6 +330,35 @@ const channel = Updates.channel ?? '—';
             <Text style={styles.infoLabel}>Numéro d'affiliation</Text>
             <Text style={styles.infoValue}>{profile?.affiliation || '—'}</Text>
           </View>
+        </View>
+
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>CONTACT</Text>
+          <Text style={styles.contactPhrase}>Une question ou un souci ? Écrivez-nous ou appelez-nous.</Text>
+
+          <TouchableOpacity
+            activeOpacity={0.7}
+            onPress={() => ouvrirContact(`mailto:${EMAIL_CONTACT}`, "Impossible d'ouvrir la messagerie", EMAIL_CONTACT)}
+            style={[styles.infoItem, styles.contactItem]}
+            accessibilityRole="button"
+            accessibilityLabel={`Écrire à ${EMAIL_CONTACT}`}
+          >
+            <Text style={styles.infoLabel}>E-mail</Text>
+            <Text style={[styles.infoValue, styles.contactValue]}>{EMAIL_CONTACT}</Text>
+            <Text style={styles.chevron}>›</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            activeOpacity={0.7}
+            onPress={() => ouvrirContact(`tel:${TELEPHONE_CONTACT.replace(/\s/g, '')}`, "Impossible de lancer l'appel", TELEPHONE_CONTACT)}
+            style={[styles.infoItem, styles.contactItem]}
+            accessibilityRole="button"
+            accessibilityLabel={`Appeler le ${TELEPHONE_CONTACT}`}
+          >
+            <Text style={styles.infoLabel}>Téléphone</Text>
+            <Text style={[styles.infoValue, styles.contactValue]}>{TELEPHONE_CONTACT}</Text>
+            <Text style={styles.chevron}>›</Text>
+          </TouchableOpacity>
         </View>
 
         <View style={styles.section}>
@@ -519,6 +561,9 @@ infoValue: {
     borderBottomColor: '#F2F2F7',
   },
   emailChangeLinkTxt: { fontSize: 13, fontWeight: '600', color: '#007AFF' },
+  contactPhrase: { fontSize: 13, fontWeight: '500', color: '#8E8E93', lineHeight: 18 },
+  contactItem: { minHeight: 44 },
+  contactValue: { color: '#007AFF', marginRight: 8 },
   chevron: { fontSize: 18, color: '#C7C7CC', fontWeight: '600' },
   logoutBtn: {
     backgroundColor: '#FF3B30',
