@@ -13,6 +13,7 @@ const telephoneCoach = require("./telephoneCoach");
 const coachsDemandes = require("./coachsDemandes");
 const imagesRecues = require("./imagesRecues");
 const adversaires = require("./lib/adversaires");
+const { libelleCategoriePoids } = require("./lib/categoriesFFBoxe");
 const axios = require("axios");
 const crypto = require("crypto");
 const Airtable = require("airtable");
@@ -964,6 +965,11 @@ exports.getBoxeurs = onRequest({
     // est porté par chaque requête du client ci-dessous.)
     let boxeurs = [];
     let boxeursEnAttente = [];
+    // Catégorie de poids calculée : le champ texte d'Airtable n'est pas recalculé
+    // quand le poids change. Il ne sert que si une donnée manque.
+    const categoriePoidsDe = (f) =>
+      libelleCategoriePoids({ dateNaissance: f['Date de naissance'], sexe: f['Sexe'], poids: f['Poids'] })
+      || f['Catégorie de poids'] || '';
     try {
       const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 }).base(process.env.AIRTABLE_BASE_ID_SECURE);
 
@@ -973,7 +979,7 @@ exports.getBoxeurs = onRequest({
       }).all()).filter(estAuCoach('Coach'));
       boxeurs = records.map(record => {
         const f = record.fields || {};
-        return { id: record.id, nom: f['Nom du boxeur'] || '', prenom: f['Prénom'] || '', sexe: f['Sexe'] || '', poids: f['Poids'] || 0, categoriePoids: f['Catégorie de poids'] || '', categorie: f['Catégorie'] || '', dateNaissance: f['Date de naissance'] || '', vic: f['Victoires '] || 0, def: f['Défaites '] || 0, nuls: f['Nuls '] || 0, ko: f['KO '] || 0, photo: f['Photo du boxeur'] ? f['Photo du boxeur'][0]?.url : null, enAttente: false };
+        return { id: record.id, nom: f['Nom du boxeur'] || '', prenom: f['Prénom'] || '', sexe: f['Sexe'] || '', poids: f['Poids'] || 0, categoriePoids: categoriePoidsDe(f), categorie: f['Catégorie'] || '', vic: f['Victoires '] || 0, def: f['Défaites '] || 0, nuls: f['Nuls '] || 0, ko: f['KO '] || 0, photo: f['Photo du boxeur'] ? f['Photo du boxeur'][0]?.url : null, enAttente: false };
       });
 
       // Combats enregistrés sur Hitting. vic/def/nuls/ko restent le palmarès
@@ -1010,9 +1016,12 @@ exports.getBoxeurs = onRequest({
           prenom: f['Prénom'] || '',
           sexe: f['Sexe'] || '',
           poids: f['Poids'] || 0,
-          categoriePoids: f['Catégorie de poids'] || '',
+          // Fiche refusée : valeur d'Airtable telle quelle, car le formulaire de
+          // renvoi la reprend et resoumettreBoxeur la réécrit dans Airtable.
+          categoriePoids: refuse ? (f['Catégorie de poids'] || '') : categoriePoidsDe(f),
           categorie: f['Catégorie'] || '',
-          dateNaissance: f['Date de naissance'] || '',
+          // Date de naissance : seulement pour préremplir ce même formulaire
+          ...(refuse ? { dateNaissance: f['Date de naissance'] || '' } : {}),
           vic: f['Victoires'] || 0,
           def: f['Défaites'] || 0,
           nuls: f['Nuls'] || 0,

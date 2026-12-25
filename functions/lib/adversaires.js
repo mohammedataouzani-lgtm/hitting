@@ -6,7 +6,7 @@
 // La date de naissance sert au calcul seulement : adversairesDe ne la renvoie
 // pas, et rien n'est journalisé ici.
 
-const { groupeAge, tranchePoids, sontCompatibles } = require("./categoriesFFBoxe");
+const { libelleCategoriePoids, sontCompatibles } = require("./categoriesFFBoxe");
 
 const STATUT_VALIDE = "Validé";
 // « Email du coach  » se termine par une espace dans Airtable : indispensable.
@@ -61,10 +61,7 @@ function adversairesDe(monBoxeur, boxeurs) {
       && b.coachIds.length > 0 && b.emailCoach
       && !b.coachIds.some((id) => monBoxeur.coachIds.includes(id))
       && sontCompatibles(monBoxeur, b))
-    .map(({ dateNaissance, ...b }) => {
-      const groupe = groupeAge(dateNaissance);
-      return { ...b, categoriePoids: `${groupe} - ${tranchePoids(b.poids, b.sexe, groupe).libelle}` };
-    });
+    .map(({ dateNaissance, ...b }) => ({ ...b, categoriePoids: libelleCategoriePoids({ ...b, dateNaissance }) }));
 }
 
 module.exports = { lireBoxeursValides, adversairesDe };

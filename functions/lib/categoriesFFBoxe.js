@@ -62,6 +62,13 @@ function tranchePoids(poids, sexe, groupe) {
   return { min, max, libelle: max === null ? `${min} kg et plus` : `${min}-${max} kg` };
 }
 
+// Texte affiché dans l'app : « Seniors - 80-85 kg », ou null si une donnée manque
+function libelleCategoriePoids({ dateNaissance, sexe, poids }) {
+  const groupe = groupeAge(dateNaissance);
+  const tranche = tranchePoids(poids, sexe, groupe);
+  return tranche && `${groupe} - ${tranche.libelle}`;
+}
+
 // Boxeurs : { dateNaissance, sexe, poids, clubId } (clubId : id Airtable du club).
 //
 // Règle PROVISOIRE (première version) : même sexe, même groupe d'âge, même
@@ -80,4 +87,4 @@ function sontCompatibles(boxeurA, boxeurB) {
   return trancheA.min === trancheB.min && trancheA.max === trancheB.max;
 }
 
-module.exports = { categorieAge, groupeAge, tranchePoids, sontCompatibles };
+module.exports = { categorieAge, groupeAge, tranchePoids, libelleCategoriePoids, sontCompatibles };

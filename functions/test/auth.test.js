@@ -806,6 +806,44 @@ async function test(name, f) {
     assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
     assert.deepStrictEqual(idsRenvoyes(r), [BOX_ALICE, ATTENTE_ALICE].sort());
   });
+  const ANCIENNE_CATEGORIE = "Seniors H - +75-81 kg (Moyen)";
+  const fichesDe = async (idAttendu) => {
+    const r = await call("getBoxeurs", "tok-alice");
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    return r.body.boxeurs.find((b) => b.id === idAttendu);
+  };
+  await test("getBoxeurs : catégorie de poids calculée, pas le texte périmé d'Airtable, rien d'écrit", async () => {
+    const { fields } = tables.Boxeurs.find((b) => b.id === BOX_ALICE);
+    fields["Catégorie de poids"] = ANCIENNE_CATEGORIE;
+    assert.strictEqual((await fichesDe(BOX_ALICE)).categoriePoids, "Seniors - 80-85 kg");
+    fields.Poids = 91;
+    assert.strictEqual((await fichesDe(BOX_ALICE)).categoriePoids, "Seniors - 90 kg et plus");
+    assert.strictEqual(fields["Catégorie de poids"], ANCIENNE_CATEGORIE);
+    assert.deepStrictEqual(calls.filter((c) => ["create", "update", "destroy", "axios.post", "axios.patch"].includes(c.op)), []);
+  });
+  await test("getBoxeurs : date de naissance, sexe ou poids manquant → ancienne catégorie gardée", async () => {
+    for (const champ of ["Date de naissance", "Sexe", "Poids"]) {
+      resetTables();
+      const { fields } = tables.Boxeurs.find((b) => b.id === BOX_ALICE);
+      delete fields[champ];
+      assert.strictEqual((await fichesDe(BOX_ALICE)).categoriePoids, "", champ);
+      fields["Catégorie de poids"] = ANCIENNE_CATEGORIE;
+      assert.strictEqual((await fichesDe(BOX_ALICE)).categoriePoids, ANCIENNE_CATEGORIE, champ);
+    }
+  });
+  await test("getBoxeurs : date de naissance jamais renvoyée, sauf fiche refusée (formulaire de renvoi)", async () => {
+    assert.ok(!JSON.stringify(await fichesDe(BOX_ALICE)).includes("2000-05-10"));
+    const { fields } = tables["Boxeurs en attente"].find((b) => b.id === ATTENTE_ALICE);
+    Object.assign(fields, { Sexe: "Homme", "Date de naissance": "2000-05-10", Poids: 81, "Catégorie de poids": ANCIENNE_CATEGORIE });
+    const enAttente = await fichesDe(ATTENTE_ALICE);
+    assert.strictEqual(enAttente.categoriePoids, "Seniors - 80-85 kg");
+    assert.ok(!JSON.stringify(enAttente).includes("2000-05-10"));
+    // Refusée : l'app renvoie ces deux valeurs telles quelles à resoumettreBoxeur
+    fields["Statut de validation"] = "Refusé";
+    const refusee = await fichesDe(ATTENTE_ALICE);
+    assert.strictEqual(refusee.categoriePoids, ANCIENNE_CATEGORIE);
+    assert.strictEqual(refusee.dateNaissance, "2000-05-10");
+  });
   await test("getBoxeurs : document Firestore piégé ignoré, sans fiche → 403", async () => {
     assert.strictEqual((await call("getBoxeurs", "tok-orphan")).statusCode, 403);
   });
@@ -1480,6 +1518,11 @@ async function test(name, f) {
       if (!indexAvant) { mesures.push(`${fn.padEnd(22)} requêtes ${apres.requetes}, lignes ${apres.lignes} (avant : git indisponible)`); return; }
       const avant = await mesurer(indexAvant, fn, query);
       assert.strictEqual(avant.r.statusCode, 200);
+      // getBoxeurs : catégorie de poids désormais calculée, date de naissance
+      // retirée (testées à part) ; tout le reste doit être identique.
+      if (fn === "getBoxeurs") {
+        for (const b of [...apres.r.body.boxeurs, ...avant.r.body.boxeurs]) { delete b.categoriePoids; delete b.dateNaissance; }
+      }
       assert.deepStrictEqual(apres.r.body, avant.r.body);
       assert.ok(apres.lignes < avant.lignes, `${fn} : ${avant.lignes} → ${apres.lignes} lignes`);
       assert.ok(apres.requetes <= avant.requetes, `${fn} : ${avant.requetes} → ${apres.requetes} requêtes`);

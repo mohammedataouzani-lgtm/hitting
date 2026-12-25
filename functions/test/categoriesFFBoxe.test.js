@@ -2,7 +2,7 @@
 // 2026/2027, compatibilité de deux boxeurs (aucun réseau).
 // Lancement (depuis functions/) : npm test
 const assert = require("assert");
-const { categorieAge, groupeAge, tranchePoids, sontCompatibles } = require("../lib/categoriesFFBoxe");
+const { categorieAge, groupeAge, tranchePoids, libelleCategoriePoids, sontCompatibles } = require("../lib/categoriesFFBoxe");
 
 const results = [];
 function test(name, f) {
@@ -138,6 +138,22 @@ test("donnée manquante chez les deux boxeurs -> non", () => {
   }
   assert.strictEqual(compatibles(boxeur({ clubId: null }), boxeur({ clubId: "recClubB" })), false);
   assert.strictEqual(compatibles(null, boxeur()), false);
+});
+
+// ── Libellé affiché ──
+
+test("libellé : groupe d'âge et tranche de poids", () => {
+  const libelle = (dateNaissance, sexe, poids) => libelleCategoriePoids({ dateNaissance, sexe, poids });
+  assert.strictEqual(libelle("2000-05-10", "Homme", 80), "Seniors - 80-85 kg");
+  assert.strictEqual(libelle("2000-05-10", "Femme", 80), "Seniors - 80 kg et plus");
+  assert.strictEqual(libelle("2010-05-10", "Homme", 64), "Juniors - 63-65 kg");
+});
+
+test("libellé : null si une donnée manque", () => {
+  const complet = { dateNaissance: "2000-05-10", sexe: "Homme", poids: 80 };
+  for (const manque of [{ dateNaissance: undefined }, { dateNaissance: "2015-01-01" }, { sexe: "" }, { poids: 0 }, { poids: undefined }]) {
+    assert.strictEqual(libelleCategoriePoids({ ...complet, ...manque }), null, JSON.stringify(manque));
+  }
 });
 
 console.log(results.join("\n"));
