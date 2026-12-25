@@ -117,6 +117,9 @@ export default function AdversairesPotentielsScreen({ navigation, route }) {
             </Text>
           )}
         </View>
+        <Text style={[s.boxerMeta, s.mentionCodeSportif]}>
+          Les adversaires proposés suivent le code sportif FFBoxe 2026-2027 : même sexe, même catégorie d'âge, même tranche de poids. L'expérience, les frères et sœurs et les autres vérifications restent à la décision du coach.
+        </Text>
 
         {loading ? (
           <View style={s.loadingContainer}>
@@ -173,6 +176,8 @@ const s = StyleSheet.create({
   sectionHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 16, marginBottom: 12 },
   sectionTitle: { fontSize: 22, fontWeight: '900', color: '#111' },
   sectionCount: { fontSize: 14, color: '#888', fontWeight: '600' },
+  // Mention sous le titre : texte secondaire (boxerMeta, 12 px), #6B6B6B = 4,71:1 sur #F5F0EB
+  mentionCodeSportif: { color: '#6B6B6B', lineHeight: 17, paddingHorizontal: 16, marginBottom: 12 },
   list: { paddingHorizontal: 16, gap: 12 },
   card: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#fff', borderRadius: 16, padding: 14, shadowColor: '#534b4b', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.05, shadowRadius: 6, elevation: 2 },
   cardAvatar: { width: 72, height: 72, borderRadius: 8, backgroundColor: '#E0E0E0', marginRight: 12, resizeMode: 'cover' },
