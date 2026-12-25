@@ -1729,7 +1729,7 @@ exports.addDemandeMatch = onRequest({
           : normaliserNom(adv.nomComplet) === nomAdversaireRecherche;
         if (!adversaireOk) continue;
         const emailAdverse = emailDeChamp(adv.emailCoach);
-        correspondances.set(`${monBoxeur.id}|${adv.id}|${emailAdverse}`, { monId: monBoxeur.id, idAdverse: adv.id, emailAdverse });
+        correspondances.set(`${monBoxeur.id}|${adv.id}|${emailAdverse}`, { monBoxeur, adversaire: adv, emailAdverse });
       }
     }
 
@@ -1747,7 +1747,9 @@ exports.addDemandeMatch = onRequest({
         code: "BOXEUR_AMBIGU",
       });
     }
-    const { monId: boxeurId, idAdverse: adversaireId, emailAdverse: emailCoach2 } = [...correspondances.values()][0];
+    const { monBoxeur, adversaire, emailAdverse: emailCoach2 } = [...correspondances.values()][0];
+    const boxeurId = monBoxeur.id;
+    const adversaireId = adversaire.id;
 
     // ── 3. Fiches Coach des deux côtés (A7, n° 11) : le demandeur est la fiche
     //       du jeton ; le destinataire, la seule fiche Coach qui porte l'e-mail
@@ -1781,6 +1783,10 @@ exports.addDemandeMatch = onRequest({
     const apiKey = process.env.AIRTABLE_SECRET_KEY;
     const baseId = process.env.AIRTABLE_BASE_ID_SECURE;
 
+    // Clubs et catégories de poids : lus sur les fiches Boxeurs. La valeur
+    // envoyée par l'app ne sert que de secours, si la fiche est incomplète.
+    const secours = (v) => (Array.isArray(v) ? v[0] : v) || "";
+
     const fields = {
       "Nom de mon boxeur": nomBoxeur || "",
       "Prénom de mon boxeur": prenomBoxeur || "",
@@ -1789,10 +1795,10 @@ exports.addDemandeMatch = onRequest({
       "Message": message || "",
       "Adresse du combat": adresse || "",
       "Email Coach 1": emailCoach1 || "",
-      "Club du boxeur": clubBoxeur || "",
-      "Club boxeur adversaire": clubAdversaire || "",
-      "Catégorie de poids demandeur": Array.isArray(categorieDemandeur) ? categorieDemandeur[0] : categorieDemandeur || "",
-      "Catégorie de poids adversaire": Array.isArray(categorieAdversaire) ? categorieAdversaire[0] : categorieAdversaire || "",
+      "Club du boxeur": monBoxeur.clubNom || secours(clubBoxeur),
+      "Club boxeur adversaire": adversaire.clubNom || secours(clubAdversaire),
+      "Catégorie de poids demandeur": libelleCategoriePoids(monBoxeur) || secours(categorieDemandeur),
+      "Catégorie de poids adversaire": adversaire.categoriePoids || secours(categorieAdversaire),
       "Type combat": typeCombat || "Gala",
       "Statut": "En attente",
       "Date demande": new Date().toISOString().split('T')[0],

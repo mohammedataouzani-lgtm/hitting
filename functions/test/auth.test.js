@@ -430,6 +430,31 @@ async function test(name, f) {
     assert.strictEqual(f["Email Coach 1"], "alice@club.fr");
     assert.strictEqual(f["Email coach 2"], "bob@club.fr");
   });
+  const CLUBS_ET_CATEGORIES = ["Club du boxeur", "Club boxeur adversaire", "Catégorie de poids demandeur", "Catégorie de poids adversaire"];
+  const clubsEtCategories = () => CLUBS_ET_CATEGORIES.map((c) => demandeCreee()[c]);
+  const valeursApp = { clubBoxeur: "Club app 1", clubAdversaire: "Club app 2", categorieDemandeur: "Cat app 1", categorieAdversaire: ["Cat app 2"] };
+  await test("addDemandeMatch : clubs et catégories de poids pris des fiches, pas de l'app, sans lecture en plus", async () => {
+    tables.Boxeurs.find((b) => b.id === BOX_BOB).fields.Poids = 84;
+    const parId = { boxeurId: BOX_ALICE, adversaireId: BOX_BOB };
+    const parNom = { prenomBoxeur: "Jean", nomBoxeur: "Pierre Dupont", prenomAdversaire: "Karim", nomAdversaire: "Benali" };
+    for (const corps of [parId, { ...parId, ...valeursApp }, parNom]) {
+      const r = await call("addDemandeMatch", "tok-alice", corps);
+      assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+      assert.deepStrictEqual(clubsEtCategories(), ["Club 10", "Club 12", "Seniors - 80-85 kg", "Seniors - 80-85 kg"]);
+      // Mon boxeur (find ou select), puis les boxeurs validés : rien d'autre
+      const lectures = calls.filter((c) => ["find", "select"].includes(c.op));
+      assert.strictEqual(lectures.filter((c) => c.table === "Boxeurs").length, 2);
+      assert.ok(lectures.every((c) => ["Boxeurs", "Coach"].includes(c.table)), JSON.stringify(lectures));
+    }
+  });
+  await test("addDemandeMatch : nom de club absent des fiches → valeur de l'app en secours, sinon vide", async () => {
+    for (const id of [BOX_ALICE, BOX_BOB]) delete tables.Boxeurs.find((b) => b.id === id).fields["Nom du club (from Liaison vers Club)"];
+    const parId = { boxeurId: BOX_ALICE, adversaireId: BOX_BOB };
+    assert.strictEqual((await call("addDemandeMatch", "tok-alice", { ...parId, ...valeursApp })).statusCode, 200);
+    assert.deepStrictEqual(clubsEtCategories(), ["Club app 1", "Club app 2", "Seniors - 80-85 kg", "Seniors - 80-85 kg"]);
+    assert.strictEqual((await call("addDemandeMatch", "tok-alice", parId)).statusCode, 200);
+    assert.deepStrictEqual(clubsEtCategories().slice(0, 2), ["", ""]);
+  });
   await test("addDemandeMatch : boxeur d'un autre coach → 403", async () => {
     const r = await call("addDemandeMatch", "tok-alice", { boxeurId: BOX_BOB, adversaireId: BOX_ALICE });
     assert.strictEqual(r.statusCode, 403);
