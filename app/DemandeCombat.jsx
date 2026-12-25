@@ -175,7 +175,7 @@ export default function DemandeCombatScreen({ navigation, route }) {
             emailCoach2: adversaire.emailCoach2 || '',
             clubBoxeur: monClub,
             clubAdversaire,
-            categorieDemandeur: boxer.categoriePoids || '',
+            categorieDemandeur: boxer.poids || '', // categoriePoids de getBoxeurs (le poids en kg est dans kg)
             categorieAdversaire: Array.isArray(adversaire.categoriePoids) ? adversaire.categoriePoids[0] : adversaire.categoriePoids || '',
             typeCombat,
             boxeurId: boxer.id,
@@ -215,7 +215,7 @@ export default function DemandeCombatScreen({ navigation, route }) {
       </View>
 
       {/* ✅ VS CARD — fixe, en dehors du ScrollView */}
-      <View style={styles.vsCard}>
+      <View style={[styles.vsCard, { borderTopColor: boxer.sexe === 'F' ? '#C2185B' : '#2196F3' }]}>
         <View style={styles.boxerProfile}>
           <Image
             source={{ uri: boxer.photo || boxer.avatar || 'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=150' }}
@@ -462,8 +462,7 @@ const styles = StyleSheet.create({
     elevation: 3,
     borderWidth: 0.5,
     borderColor: '#E8E8E8',
-    borderTopWidth: 5,
-    borderTopColor: '#C2185B',
+    borderTopWidth: 5, // couleur selon le sexe de mon boxeur, donnée sur la carte
   },
   boxerProfile: { flex: 1, alignItems: 'center' },
   avatar: { width: 64, height: 64, borderRadius: 32, backgroundColor: '#E0E0E0', marginBottom: 8 },
