@@ -12,6 +12,7 @@ const cacheFicheCoach = require("./cacheFicheCoach");
 const telephoneCoach = require("./telephoneCoach");
 const coachsDemandes = require("./coachsDemandes");
 const imagesRecues = require("./imagesRecues");
+const adversaires = require("./lib/adversaires");
 const axios = require("axios");
 const crypto = require("crypto");
 const Airtable = require("airtable");
@@ -102,15 +103,6 @@ const creerBaseAirtable = () =>
 
 // ----- Lectures Airtable restreintes (n° 20) -----
 // Les tables ne sont plus lues en entier : chaque lecture porte un filtre.
-// Préfiltre « contient l'e-mail » : `{champ} & ""` convertit en texte un champ
-// texte comme un lookup (valeurs jointes par des virgules). FIND accepterait
-// aussi « ba@club.fr » pour « a@club.fr » : le contrôle exact fait en
-// JavaScript derrière chaque lecture reste donc indispensable.
-const formuleContientEmail = (email, ...champs) => {
-  const e = echapperFormule(String(email || "").trim().toLowerCase());
-  const tests = champs.map((champ) => `FIND("${e}", LOWER({${champ}} & ""))`);
-  return tests.length === 1 ? tests[0] : `OR(${tests.join(", ")})`;
-};
 
 // Lecture de fiches par identifiant, par lots (formule de longueur bornée).
 // Les identifiants qui n'ont pas la forme « rec… » sont ignorés : rien
@@ -1541,7 +1533,6 @@ exports.getMatchsPossibles = onRequest({
     const auth = await authentifierCoach(req, res, creerBaseAirtable());
     if (!auth) return;
     const uid = auth.uid;
-    const coachEmail = auth.email;
 
     const boxeurId = req.query.boxeurId;
    const dateSouhaitee = req.query.dateSouhaitee || null;
@@ -1555,7 +1546,12 @@ if (!boxeurId) return res.status(400).json({ error: "boxeurId manquant" });
     // ── Fonction de normalisation des noms ──
     const normalizeNom = (str) => str.toLowerCase().trim().split(/\s+/).sort().join(' ');
 
-
+    // ── Mon boxeur : validé et lié au coach connecté, sinon liste vide ──
+    const boxeursValides = await adversaires.lireBoxeursValides(base);
+    const monBoxeur = boxeursValides.find((b) => b.id === boxeurId);
+    if (!monBoxeur || !monBoxeur.coachIds.includes(auth.coach.id)) {
+      return res.status(200).json({ success: true, matchs: [] });
+    }
 
 // Après — filtre par date uniquement si dateSouhaitee est fournie
 // ── Récupère les demandes actives (En attente + Accepté) ──
@@ -1590,110 +1586,34 @@ for (const dem of demandesRecords) {
   pairesDejaDemandeesSet.add(paire);
 }
 
-    // ── Matchs possibles du coach (préfiltre e-mail, n° 20 ; contrôle exact ci-dessous) ──
-    const allRecords = await base("Matchs possibles").select({
-      filterByFormula: formuleContientEmail(coachEmail, "Email coach 1", "Email coach 2"),
-      fields: [
-        "Email coach 1",
-        "Email coach 2",
-        "Boxeur 1",
-        "Boxeur 2",
-        "Nom et prénom boxeur 1",
-        "Nom et prénom boxeur 2 ",
-        "Photo du  boxeur",
-        "Photo boxeur 2 ",
-        "Palmares (from Boxeurs)",
-        "Palmares (from Palmares boxeur 2)",
-        "club Boxeur demandeur",
-        "club Boxeur 1",
-        "Affichage combat",
-        "Catégorie de poids",
-        "Nom club Boxeur 1",
-        "Nom club Boxeur 2",
-        "Sexe"
-      ]
-    }).all();
-    console.log('📦 Total records:', allRecords.length);
-
+    // ── Adversaires calculés à la volée (lib/adversaires.js) ──
     const matchs = [];
-    const seenAdversaireIds = new Set();
-
-    for (const record of allRecords) {
-      const f = record.fields || {};
-
-      const emailCoach1 = Array.isArray(f["Email coach 1"]) ? f["Email coach 1"][0] : f["Email coach 1"] || "";
-      const emailCoach2 = Array.isArray(f["Email coach 2"]) ? f["Email coach 2"][0] : f["Email coach 2"] || "";
-      const boxeur1Ids = Array.isArray(f["Boxeur 1"]) ? f["Boxeur 1"].map(b => b.id || b) : [];
-      const boxeur2Ids = Array.isArray(f["Boxeur 2"]) ? f["Boxeur 2"].map(b => b.id || b) : [];
-
-      const isCoach1Match = emailCoach1.toLowerCase() === coachEmail.toLowerCase() && boxeur1Ids.includes(boxeurId);
-      const isCoach2Match = emailCoach2.toLowerCase() === coachEmail.toLowerCase() && boxeur2Ids.includes(boxeurId);
-
-      if (!isCoach1Match && !isCoach2Match) continue;
-
-      const isCoach1 = isCoach1Match;
-
-      const adversaireNom = isCoach1
-        ? (f["Nom et prénom boxeur 2 "] || "")
-        : (f["Nom et prénom boxeur 1"] || "");
-
-      const monNom = isCoach1
-        ? (f["Nom et prénom boxeur 1"] || "")
-        : (f["Nom et prénom boxeur 2 "] || "");
-
-      const adversaireId = isCoach1
-        ? (boxeur2Ids[0] || null)
-        : (boxeur1Ids[0] || null);
-
-      if (!adversaireNom || adversaireNom.trim() === '') continue;
-
-      const pairKey = [boxeurId, adversaireId].sort().join('-');
-      if (!adversaireId || seenAdversaireIds.has(pairKey)) continue;
-      seenAdversaireIds.add(pairKey);
-
+    for (const adv of adversaires.adversairesDe(monBoxeur, boxeursValides)) {
       // ── Filtre : paire déjà demandée à cette date ? ──
-      const monNomNormalized = normalizeNom(monNom);
-      const adversaireNomNormalized = normalizeNom(adversaireNom);
-      const paireCle = [monNomNormalized, adversaireNomNormalized].sort().join('|');
-
+      const paireCle = [normalizeNom(monBoxeur.nomComplet), normalizeNom(adv.nomComplet)].sort().join('|');
       if (pairesDejaDemandeesSet.has(paireCle)) {
-        console.log('🚫 Paire filtrée (déjà demandée):', paireCle);
+        console.log('🚫 Adversaire filtré (déjà demandé):', adv.id);
         continue;
       }
 
-      let adversaireClub = "";
-      adversaireClub = isCoach1
-        ? (Array.isArray(f["Nom club Boxeur 2"]) ? f["Nom club Boxeur 2"][0] : f["Nom club Boxeur 2"] || "")
-        : (Array.isArray(f["Nom club Boxeur 1"]) ? f["Nom club Boxeur 1"][0] : f["Nom club Boxeur 1"] || "");
-
-      const adversairePhoto = isCoach1
-        ? (f["Photo boxeur 2 "] ? f["Photo boxeur 2 "][0]?.url : null)
-        : (f["Photo du  boxeur"] ? f["Photo du  boxeur"][0]?.url : null);
-
-      const palmaresStr = isCoach1
-        ? (Array.isArray(f["Palmares (from Palmares boxeur 2)"]) ? f["Palmares (from Palmares boxeur 2)"][0] : f["Palmares (from Palmares boxeur 2)"] || "")
-        : (Array.isArray(f["Palmares (from Boxeurs)"]) ? f["Palmares (from Boxeurs)"][0] : f["Palmares (from Boxeurs)"] || "");
-
       let palmares = { vic: '—', def: '—', nuls: '—', ko: '—' };
-      if (palmaresStr) {
-        const m = palmaresStr.match(/(\d+)V-(\d+)D-(\d+)N\s*\((\d+)KO\)/i);
-        if (m) palmares = { vic: m[1], def: m[2], nuls: m[3], ko: m[4] };
-      }
+      const m = adv.palmares.match(/(\d+)V-(\d+)D-(\d+)N\s*\((\d+)KO\)/i);
+      if (m) palmares = { vic: m[1], def: m[2], nuls: m[3], ko: m[4] };
 
-      console.log('✅ Match:', adversaireNom, '| club:', adversaireClub);
-
+      // Format attendu par les apps installées : sexe et categoriePoids sont
+      // des tableaux (anciennes recherches Airtable de « Matchs possibles »).
       matchs.push({
-        id: record.id,
-        affichageCombat: f["Affichage combat"] || "",
+        id: adv.id,
+        affichageCombat: `${monBoxeur.nomComplet} VS ${adv.nomComplet}`,
         // ID de la fiche Boxeurs de l'adversaire : renvoyé par addDemandeMatch
         // pour lier la demande (et donc le futur résultat) au bon boxeur.
-        adversaireId,
-        adversaireNom,
-        adversaireClub,
-        adversairePhoto,
-        sexe: f["Sexe"] || "",
-        categoriePoids: f["Catégorie de poids"] || "",
-        emailCoach2: isCoach1 ? emailCoach2 : emailCoach1,
+        adversaireId: adv.id,
+        adversaireNom: adv.nomComplet,
+        adversaireClub: adv.clubNom,
+        adversairePhoto: adv.photoUrl,
+        sexe: [adv.sexe],
+        categoriePoids: [adv.categoriePoids],
+        emailCoach2: adv.emailCoach,
         palmares,
       });
     }
@@ -1781,37 +1701,26 @@ exports.addDemandeMatch = onRequest({
       }
     }
 
-    // ── 2. Adversaire et e-mail du coach adverse : retrouvés dans Matchs
-    //       possibles, avec la même règle que getMatchsPossibles (mon e-mail et
-    //       mon boxeur d'un côté, l'adversaire de l'autre). L'adversaire est
-    //       identifié par son ID s'il est fourni, sinon par son nom. Le filtre
-    //       Airtable ne fait que réduire la liste ; le contrôle exact est ici.
+    // ── 2. Adversaire et e-mail du coach adverse : parmi les adversaires
+    //       calculés pour mon boxeur, comme dans getMatchsPossibles
+    //       (lib/adversaires.js). L'adversaire est identifié par son ID s'il est
+    //       fourni, sinon par son nom.
     const adversaireParId = estIdAirtable(adversaireIdRecu);
     const nomAdversaireRecherche = normaliserNom(`${prenomAdversaire || ""} ${nomAdversaire || ""}`);
     if (!adversaireParId && !nomAdversaireRecherche) return res.status(400).json({ error: "Adversaire manquant" });
 
-    const candidats = await base("Matchs possibles").select({
-      filterByFormula: `OR(FIND("${emailFormule}", LOWER(ARRAYJOIN({Email coach 1}))), FIND("${emailFormule}", LOWER(ARRAYJOIN({Email coach 2}))))`,
-      fields: ["Email coach 1", "Email coach 2", "Boxeur 1", "Boxeur 2", "Nom et prénom boxeur 1", "Nom et prénom boxeur 2 "],
-    }).all();
+    const boxeursValides = await adversaires.lireBoxeursValides(base);
 
     // Combinaisons distinctes (mon boxeur, adversaire, coach adverse) trouvées
     const correspondances = new Map();
-    for (const record of candidats) {
-      const f = record.fields || {};
-      const cotes = [
-        { email: emailDeChamp(f["Email coach 1"]), ids: f["Boxeur 1"] || [], autreEmail: emailDeChamp(f["Email coach 2"]), autreIds: f["Boxeur 2"] || [], autreNom: f["Nom et prénom boxeur 2 "] },
-        { email: emailDeChamp(f["Email coach 2"]), ids: f["Boxeur 2"] || [], autreEmail: emailDeChamp(f["Email coach 1"]), autreIds: f["Boxeur 1"] || [], autreNom: f["Nom et prénom boxeur 1"] },
-      ];
-      for (const c of cotes) {
-        if (c.email !== auth.email) continue;
-        const monId = idsMesBoxeurs.find((id) => c.ids.includes(id));
-        const idAdverse = c.autreIds[0] || null;
-        if (!monId || !idAdverse || !c.autreEmail) continue;
+    for (const monBoxeur of boxeursValides.filter((b) => idsMesBoxeurs.includes(b.id))) {
+      for (const adv of adversaires.adversairesDe(monBoxeur, boxeursValides)) {
         const adversaireOk = adversaireParId
-          ? idAdverse === adversaireIdRecu
-          : normaliserNom(c.autreNom) === nomAdversaireRecherche;
-        if (adversaireOk) correspondances.set(`${monId}|${idAdverse}|${c.autreEmail}`, { monId, idAdverse, emailAdverse: c.autreEmail });
+          ? adv.id === adversaireIdRecu
+          : normaliserNom(adv.nomComplet) === nomAdversaireRecherche;
+        if (!adversaireOk) continue;
+        const emailAdverse = emailDeChamp(adv.emailCoach);
+        correspondances.set(`${monBoxeur.id}|${adv.id}|${emailAdverse}`, { monId: monBoxeur.id, idAdverse: adv.id, emailAdverse });
       }
     }
 

@@ -46,6 +46,12 @@ const DEMANDE = ID(30), RESULTAT = ID(40), MATCH = ID(50), ATTENTE_ALICE = ID(60
 // Document coach piégé, servi pour tout chemin absent de firestoreDocs :
 // e-mail, fiche Airtable et club d'un autre coach.
 const DOC_PIEGE = { email: "victime@club.fr", airtableRecordId: COACH_BOB, clubId: CLUB_PIRATE };
+// Fiche Boxeurs complète et validée : Homme senior de 81 kg, sauf `champs`
+const ficheBoxeur = (coachId, emailCoach, clubId, prenom, nom, champs = {}) => ({
+  "statut validation": "Validé", Coach: [coachId], "Email du coach ": [emailCoach],
+  "Liaison vers Club": [clubId], "Nom du club (from Liaison vers Club)": [`Club ${clubId.slice(-2)}`],
+  "Prénom": prenom, "Nom du boxeur": nom, Sexe: "Homme", "Date de naissance": "2000-05-10", Poids: 81, ...champs,
+});
 let tables, firestoreDocs, authUsers, echecUpdateAirtable, echecGetUser, echecTransaction;
 // Horloge simulée : Date.now() avance de `decalageHorloge` ms
 const vraiNow = Date.now;
@@ -89,10 +95,11 @@ function resetTables() {
     ],
     Club: [{ id: CLUB_LIBRE, fields: { "Nom du club": "Club libre" } }],
     Boxeurs: [
-      { id: BOX_ALICE, fields: { Coach: [COACH_ALICE], "Prénom": "Jean Pierre", "Nom du boxeur": "Dupont" } },
-      { id: BOX_BOB, fields: { Coach: [COACH_BOB], "Prénom": "Karim", "Nom du boxeur": "Benali" } },
-      { id: BOX_CAROLE, fields: { Coach: [COACH_CAROLE], "Prénom": "Lina", "Nom du boxeur": "Martin" } },
+      { id: BOX_ALICE, fields: ficheBoxeur(COACH_ALICE, "alice@club.fr", CLUB_ALICE, "Jean Pierre", "Dupont", { Palmares: "9V-8D-7N (6KO)" }) },
+      { id: BOX_BOB, fields: ficheBoxeur(COACH_BOB, "Bob@club.fr", ID(12), "Karim", "Benali", { Palmares: "3V-2D-1N (0KO)" }) },
+      { id: BOX_CAROLE, fields: ficheBoxeur(COACH_CAROLE, "carole@club.fr", ID(14), "Lina", "Martin", { Sexe: "Femme", Poids: 58 }) },
     ],
+    // Plus lue par le serveur : gardée pour la comparaison avec l'index.js d'avant A5
     "Matchs possibles": [
       {
         id: MATCH,
@@ -416,7 +423,7 @@ async function test(name, f) {
   });
 
   // --- addDemandeMatch, app récente (IDs fournis) ---
-  await test("addDemandeMatch : e-mails pris du jeton et de Matchs possibles, pas du client", async () => {
+  await test("addDemandeMatch : e-mails pris du jeton et de la fiche du boxeur adverse, pas du client", async () => {
     const r = await call("addDemandeMatch", "tok-alice", { boxeurId: BOX_ALICE, adversaireId: BOX_BOB, emailCoach1: "pirate@x.fr", emailCoach2: "spam@x.fr" });
     assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
     const f = demandeCreee();
@@ -428,10 +435,86 @@ async function test(name, f) {
     assert.strictEqual(r.statusCode, 403);
     assert.strictEqual(demandeCreee(), null);
   });
-  await test("addDemandeMatch : adversaire absent des matchs possibles → 403", async () => {
-    tables.Boxeurs.push({ id: ID(22), fields: { Coach: [COACH_BOB] } });
-    const r = await call("addDemandeMatch", "tok-alice", { boxeurId: BOX_ALICE, adversaireId: ID(22) });
-    assert.strictEqual(r.statusCode, 403);
+  await test("addDemandeMatch : adversaire incompatible, sans coach ou non validé → 403, rien créé", async () => {
+    const cas = { "autre tranche": { Poids: 79 }, "sans coach": { Coach: undefined, "Email du coach ": undefined }, "non validé": { "statut validation": undefined }, "même club": { "Liaison vers Club": [CLUB_ALICE] } };
+    for (const [nom, champs] of Object.entries(cas)) {
+      resetTables();
+      tables.Boxeurs.push({ id: ID(22), fields: ficheBoxeur(COACH_BOB, "bob@club.fr", ID(12), "Paul", "Durand", champs) });
+      const r = await call("addDemandeMatch", "tok-alice", { boxeurId: BOX_ALICE, adversaireId: ID(22) });
+      assert.strictEqual(r.statusCode, 403, nom);
+      assert.strictEqual(demandeCreee(), null, nom);
+    }
+  });
+  await test("tout adversaire affiché par getMatchsPossibles est accepté par addDemandeMatch, par ID et par nom", async () => {
+    tables.Boxeurs.push({ id: ID(22), fields: ficheBoxeur(COACH_CAROLE, "carole@club.fr", ID(14), "Paul Henri", "De La Cruz", { Poids: 84 }) });
+    const { matchs } = (await call("getMatchsPossibles", "tok-alice", {}, {}, { boxeurId: BOX_ALICE })).body;
+    assert.deepStrictEqual(matchs.map((m) => m.adversaireId), [BOX_BOB, ID(22)]);
+    for (const m of matchs) {
+      const [prenomAdversaire, ...reste] = m.adversaireNom.split(" ");
+      const noms = { prenomBoxeur: "Jean", nomBoxeur: "Pierre Dupont", prenomAdversaire, nomAdversaire: reste.join(" ") };
+      for (const corps of [{ boxeurId: BOX_ALICE, adversaireId: m.adversaireId }, noms]) {
+        const r = await call("addDemandeMatch", "tok-alice", corps);
+        assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+        assert.deepStrictEqual(demandeCreee()["Boxeur adversaire"], [m.adversaireId]);
+        assert.strictEqual(demandeCreee()["Email coach 2"], m.emailCoach2.toLowerCase());
+      }
+    }
+  });
+
+  // --- getMatchsPossibles, calcul à la volée ---
+  const matchsDe = (tok, boxeurId) => call("getMatchsPossibles", tok, {}, {}, { boxeurId });
+  await test("getMatchsPossibles : format exact, palmarès et « Prénom Nom » de l'adversaire dans les deux sens", async () => {
+    tables.Boxeurs[1].fields["Photo du boxeur"] = [{ url: "https://photo/bob" }];
+    const r = await matchsDe("tok-alice", BOX_ALICE);
+    assert.strictEqual(r.statusCode, 200);
+    assert.deepStrictEqual(r.body, { success: true, matchs: [{
+      id: BOX_BOB, affichageCombat: "Jean Pierre Dupont VS Karim Benali", adversaireId: BOX_BOB, adversaireNom: "Karim Benali",
+      adversaireClub: "Club 12", adversairePhoto: "https://photo/bob", sexe: ["Homme"], categoriePoids: ["Seniors - 80-85 kg"],
+      emailCoach2: "Bob@club.fr", palmares: { vic: "3", def: "2", nuls: "1", ko: "0" },
+    }] });
+    assert.ok(!calls.some((c) => c.table === "Matchs possibles"));
+    const [m] = (await matchsDe("tok-bob", BOX_BOB)).body.matchs;
+    assert.strictEqual(m.adversaireNom, "Jean Pierre Dupont");
+    assert.deepStrictEqual(m.palmares, { vic: "9", def: "8", nuls: "7", ko: "6" });
+    assert.strictEqual(m.adversairePhoto, null);
+  });
+  await test("getMatchsPossibles : boxeur d'un autre coach, inconnu ou non validé → liste vide", async () => {
+    for (const id of [BOX_BOB, ID(777)]) {
+      const r = await matchsDe("tok-alice", id);
+      assert.strictEqual(r.statusCode, 200);
+      assert.deepStrictEqual(r.body, { success: true, matchs: [] });
+    }
+    delete tables.Boxeurs[0].fields["statut validation"];
+    assert.deepStrictEqual((await matchsDe("tok-alice", BOX_ALICE)).body, { success: true, matchs: [] });
+  });
+  await test("getMatchsPossibles : demande « En attente » ou « Accepté » masquée (envoyée ou reçue), « Refusé » non", async () => {
+    const alice = { "Prénom de mon boxeur": "Jean", "Nom de mon boxeur": "Pierre Dupont", "Prénom du boxeur adversaire": "Benali", "Nom du boxeur adversaire": "Karim" };
+    const bob = { "Prénom de mon boxeur": "Karim", "Nom de mon boxeur": "Benali", "Prénom du boxeur adversaire": "Jean Pierre", "Nom du boxeur adversaire": "Dupont", "Email Coach 1": "bob@club.fr", "Email coach 2": "alice@club.fr" };
+    for (const [noms, Statut, attendu] of [[alice, "En attente", 0], [alice, "Accepté", 0], [bob, "En attente", 0], [bob, "Accepté", 0], [alice, "Refusé", 1], [bob, "Refusé", 1]]) {
+      resetTables();
+      Object.assign(tables.Demandedematch[0].fields, noms, { Statut });
+      assert.strictEqual((await matchsDe("tok-alice", BOX_ALICE)).body.matchs.length, attendu, Statut);
+    }
+  });
+  await test("date de naissance : ni renvoyée ni journalisée par getMatchsPossibles et addDemandeMatch", async () => {
+    const lignes = [];
+    const vrais = { log: console.log, error: console.error, warn: console.warn };
+    const capture = (...a) => lignes.push(JSON.stringify(a));
+    const appel = async (fn, body, query) => {
+      const res = { statusCode: 200, set() {}, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; }, send(b) { this.body = b; return this; } };
+      await fns[fn]({ method: "POST", headers: { authorization: "Bearer tok-alice" }, body, query }, res);
+      assert.strictEqual(res.statusCode, 200);
+      lignes.push(JSON.stringify(res.body));
+    };
+    calls.length = 0;
+    Object.assign(console, { log: capture, error: capture, warn: capture });
+    try {
+      await appel("getMatchsPossibles", {}, { boxeurId: BOX_ALICE });
+      await appel("addDemandeMatch", { boxeurId: BOX_ALICE, adversaireId: BOX_BOB }, {});
+    } finally { Object.assign(console, vrais); }
+    const tout = lignes.join("\n") + JSON.stringify(calls.filter((c) => ["log", "warn", "axios.post"].includes(c.op)));
+    assert.ok(tout.includes(BOX_BOB));
+    assert.ok(!tout.includes("2000-05-10") && !/naissance/i.test(tout), tout);
   });
 
   // --- addDemandeMatch, anciennes versions (ni boxeurId ni adversaireId) ---
@@ -456,19 +539,26 @@ async function test(name, f) {
     assert.strictEqual(r.statusCode, 404);
     assert.strictEqual(demandeCreee(), null);
   });
-  await test("ancienne app : adversaire inconnu des matchs possibles → 403", async () => {
+  await test("ancienne app : adversaire inconnu → 403", async () => {
     const r = await call("addDemandeMatch", "tok-alice", { ...ancienneApp, prenomAdversaire: "Inconnu", nomAdversaire: "Total" });
     assert.strictEqual(r.statusCode, 403);
   });
   await test("ancienne app : homonymes chez le coach, tous deux matchés → 409, rien créé", async () => {
-    tables.Boxeurs.push({ id: ID(23), fields: { Coach: [COACH_ALICE], "Prénom": "Jean", "Nom du boxeur": "Pierre Dupont" } });
-    tables["Matchs possibles"].push({ id: ID(51), fields: { ...tables["Matchs possibles"][0].fields, "Boxeur 1": [ID(23)] } });
+    tables.Boxeurs.push({ id: ID(23), fields: ficheBoxeur(COACH_ALICE, "alice@club.fr", CLUB_ALICE, "Jean", "Pierre Dupont") });
     const r = await call("addDemandeMatch", "tok-alice", ancienneApp);
     assert.strictEqual(r.statusCode, 409);
     assert.strictEqual(demandeCreee(), null);
   });
+  await test("ancienne app : deux adversaires compatibles de même nom → 409 ; par ID → 200", async () => {
+    tables.Boxeurs.push({ id: ID(23), fields: ficheBoxeur(COACH_CAROLE, "carole@club.fr", ID(14), "Karim", "Benali") });
+    assert.strictEqual((await call("addDemandeMatch", "tok-alice", ancienneApp)).statusCode, 409);
+    assert.strictEqual(demandeCreee(), null);
+    const r = await call("addDemandeMatch", "tok-alice", { ...ancienneApp, boxeurId: BOX_ALICE, adversaireId: ID(23) });
+    assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+    assert.deepStrictEqual(demandeCreee()["Boxeur adversaire"], [ID(23)]);
+  });
   await test("ancienne app : homonyme sans match avec cet adversaire → pas d'ambiguïté, 200", async () => {
-    tables.Boxeurs.push({ id: ID(23), fields: { Coach: [COACH_ALICE], "Prénom": "Jean", "Nom du boxeur": "Pierre Dupont" } });
+    tables.Boxeurs.push({ id: ID(23), fields: ficheBoxeur(COACH_ALICE, "alice@club.fr", CLUB_ALICE, "Jean", "Pierre Dupont", { Poids: 60 }) });
     const r = await call("addDemandeMatch", "tok-alice", ancienneApp);
     assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
     assert.deepStrictEqual(demandeCreee()["Mon boxeur"], [BOX_ALICE]);
@@ -1346,7 +1436,7 @@ async function test(name, f) {
       tables.Demandedematch.push({ id: ID(1000 + n), fields: { "Email Coach 1": e1, "Email coach 2": e2, Statut: statuts[n % 3], "Date souhaitée": "2026-12-20T18:00:00.000Z", "Prénom de mon boxeur": "Jean Pierre", "Nom de mon boxeur": "Dupont", "Prénom du boxeur adversaire": `B${n}`, "Nom du boxeur adversaire": "X" } });
       tables["Résultats"].push({ id: ID(2000 + n), fields: { "Email coach A": [e1], "Email coach B": [e2], "Résultat Coach A": "Victoire", "Date du combat": "2026-10-01" } });
       tables["Matchs possibles"].push({ id: ID(3000 + n), fields: { "Email coach 1": [e1], "Email coach 2": [e2], "Boxeur 1": [ID(4000 + n)], "Boxeur 2": [ID(4001 + n)], "Nom et prénom boxeur 1": `A${n}`, "Nom et prénom boxeur 2 ": `B${n}` } });
-      tables.Boxeurs.push({ id: ID(4000 + n), fields: { Coach: [ID(5000 + n)], "Prénom": `P${n}`, "Nom du boxeur": `N${n}`, "Victoires ": 1 } });
+      tables.Boxeurs.push({ id: ID(4000 + n), fields: ficheBoxeur(ID(5000 + n), e1, ID(8000 + n), `P${n}`, `N${n}`, { Sexe: "Femme", "Victoires ": 1 }) });
       tables["Boxeurs en attente"].push({ id: ID(6000 + n), fields: { "Liaison vers Coach": [COACH_BOB], "Statut de validation": "En attente" } });
     }
   }
@@ -1378,8 +1468,15 @@ async function test(name, f) {
       for (const s of apres.selects) {
         assert.ok(s.opts.filterByFormula, `${fn} lit ${s.table} sans filtre`);
       }
-      // Au plus les lignes d'Alice (+ la fiche Coach), aucune des 60 des autres coachs
-      assert.ok(apres.lignes <= 8, `${fn} : ${apres.lignes} lignes lues`);
+      // Au plus les lignes d'Alice (+ la fiche Coach), aucune des 60 des autres coachs.
+      // Exception : getMatchsPossibles lit une fois tous les boxeurs validés pour
+      // calculer les adversaires, mais aucune demande des autres coachs.
+      const boxeursLus = fn === "getMatchsPossibles" ? tables.Boxeurs.length : 0;
+      if (boxeursLus) {
+        const lectures = apres.selects.filter((s) => s.table === "Boxeurs");
+        assert.deepStrictEqual(lectures.map((s) => [s.opts.filterByFormula, s.lignes]), [['{statut validation} = "Validé"', boxeursLus]]);
+      }
+      assert.ok(apres.lignes <= 8 + boxeursLus, `${fn} : ${apres.lignes} lignes lues`);
       if (!indexAvant) { mesures.push(`${fn.padEnd(22)} requêtes ${apres.requetes}, lignes ${apres.lignes} (avant : git indisponible)`); return; }
       const avant = await mesurer(indexAvant, fn, query);
       assert.strictEqual(avant.r.statusCode, 200);
