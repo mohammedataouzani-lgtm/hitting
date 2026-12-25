@@ -13,6 +13,7 @@ import { useFocusEffect } from "@react-navigation/native";
 import { EditBoxeurSheet } from "./FicheBoxeur";
 import useHauteurFeuille from "./components/useHauteurFeuille";
 import { nomsDuBoxeur } from "./utils/boxeur";
+import { texteKg } from "./utils/poids";
 import {
   View,
   Text,
@@ -1117,7 +1118,7 @@ React.useEffect(() => {
           sexe: b.sexe === "Femme" ? "F" : "H",
           categorie: b.categorie || "",
           poids: b.categoriePoids || "",
-          kg: b.poids ? `${b.poids} kg` : "—",
+          kg: texteKg(b.poids),
           vic: b.vic || 0,
           def: b.def || 0,
           nuls: b.nuls || 0,
@@ -1198,10 +1199,14 @@ React.useEffect(() => {
     ...new Set(boxeurs.map((b) => b.poids).filter(Boolean)),
   ];
 
+  // Après un changement de poids, la catégorie filtrée peut ne plus exister :
+  // le filtre est alors ignoré, sinon la liste paraîtrait vide.
+  const filtrePoidsActif = categoriesPoidsDisponibles.includes(filterPoids) ? filterPoids : null;
+
   const filteredBoxeurs = boxeurs.filter((b) => {
     const matchSearch = b.nom.toLowerCase().includes(search.toLowerCase());
     const matchSexe = !filterSexe || b.sexe === filterSexe;
-    const matchPoids = !filterPoids || b.poids === filterPoids;
+    const matchPoids = !filtrePoidsActif || b.poids === filtrePoidsActif;
     return matchSearch && matchSexe && matchPoids;
   });
   const handleAddBoxeur = (newBoxeur) => {
@@ -1334,7 +1339,7 @@ React.useEffect(() => {
           contentContainerStyle={s.filtersRow}
         >
           <TouchableOpacity
-            style={[s.chip, !filterSexe && !filterPoids && s.chipActive]}
+            style={[s.chip, !filterSexe && !filtrePoidsActif && s.chipActive]}
             onPress={() => {
               setFilterSexe(null);
               setFilterPoids(null);
@@ -1343,7 +1348,7 @@ React.useEffect(() => {
             <Text
               style={[
                 s.chipTxt,
-                !filterSexe && !filterPoids && s.chipTxtActive,
+                !filterSexe && !filtrePoidsActif && s.chipTxtActive,
               ]}
             >
               Tous

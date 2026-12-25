@@ -9,6 +9,7 @@ import { getAuth } from 'firebase/auth';
 import * as ImagePicker from 'expo-image-picker';
 import useHauteurFeuille from './components/useHauteurFeuille';
 import { nomsDuBoxeur, nomsPourEnvoi } from './utils/boxeur';
+import { MESSAGE_POIDS, lirePoids, texteKg, saisieDepuisKg } from './utils/poids';
 
 const { width, height } = Dimensions.get('window');
 const SHEET_HEIGHT = height * 0.85;
@@ -25,6 +26,7 @@ export function EditBoxeurSheet({ visible, onClose, boxer, onSave }) {
   const [photoBoxeur, setPhotoBoxeur] = useState(null);
   const [nom, setNom] = useState('');
   const [prenom, setPrenom] = useState('');
+  const [poids, setPoids] = useState('');
   const [victoires, setVictoires] = useState('');
   const [defaites, setDefaites] = useState('');
   const [nuls, setNuls] = useState('');
@@ -39,6 +41,7 @@ export function EditBoxeurSheet({ visible, onClose, boxer, onSave }) {
       const noms = nomsPourEnvoi(boxer);
       setPrenom(noms.prenom);
       setNom(noms.nom);
+      setPoids(saisieDepuisKg(boxer.kg));
       setVictoires(String(boxer.vic ?? ''));
       setDefaites(String(boxer.def ?? ''));
       setNuls(String(boxer.nuls ?? ''));
@@ -64,10 +67,15 @@ export function EditBoxeurSheet({ visible, onClose, boxer, onSave }) {
 
   const handleClose = () => { setErrors({}); onClose(); };
 
+  // Poids envoyé seulement s'il a changé : une fiche sans poids, ou hors des
+  // limites, n'empêche pas de corriger le reste.
+  const poidsModifie = poids.trim() !== saisieDepuisKg(boxer?.kg);
+
   const validate = () => {
     const e = {};
     if (!nom.trim()) e.nom = true;
     if (!prenom.trim()) e.prenom = true;
+    if (poidsModifie && lirePoids(poids) === null) e.poids = true;
     return e;
   };
 
@@ -84,6 +92,7 @@ export function EditBoxeurSheet({ visible, onClose, boxer, onSave }) {
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${idToken}` },
         body: JSON.stringify({
           boxeurId: boxer.id, nom: noms.nomFamille, prenom: noms.prenom,
+          ...(poidsModifie ? { poids: lirePoids(poids) } : {}),
           victoires: victoires ? parseInt(victoires) : 0,
           defaites: defaites ? parseInt(defaites) : 0,
           nuls: nuls ? parseInt(nuls) : 0,
@@ -91,10 +100,14 @@ export function EditBoxeurSheet({ visible, onClose, boxer, onSave }) {
           photoBoxeurBase64: photoBoxeur ? photoBoxeur.base64 : null,
         }),
       });
+      const data = await response.json().catch(() => ({}));
+      if (data.code === 'POIDS_INVALIDE') { setErrors({ poids: true }); return; }
       if (!response.ok) throw new Error('Erreur serveur');
       onSave({
         ...boxer,
         ...noms, // prenom, nomFamille et nom complet affiché
+        // Poids enregistré et catégorie calculée par le serveur
+        ...(data.poids !== undefined ? { kg: texteKg(data.poids), poids: data.categoriePoids } : {}),
         vic: victoires ? parseInt(victoires) : boxer.vic,
         def: defaites ? parseInt(defaites) : boxer.def,
         nuls: nuls ? parseInt(nuls) : boxer.nuls,
@@ -164,6 +177,19 @@ export function EditBoxeurSheet({ visible, onClose, boxer, onSave }) {
                 <TextInput style={[es.input, errors.prenom && es.inputError]} placeholder="Jean" placeholderTextColor="#C0C0C0" value={prenom} autoCapitalize="words" onChangeText={(v) => { setPrenom(v); setErrors(p => ({ ...p, prenom: false })); }} />
               </View>
             </View>
+
+            <Text style={es.fieldLabel}>Poids (kg)</Text>
+            <TextInput
+              style={[es.input, errors.poids && es.inputError]}
+              placeholder="ex : 80,5"
+              placeholderTextColor="#C0C0C0"
+              value={poids}
+              onChangeText={(v) => { setPoids(v); setErrors(p => ({ ...p, poids: false })); }}
+              keyboardType="decimal-pad"
+              maxLength={5}
+              accessibilityLabel="Poids en kilos"
+            />
+            {errors.poids && <Text style={es.errorTxt}>{MESSAGE_POIDS}</Text>}
 
             <Text style={es.sectionLabel}>PALMARÈS HORS HITTING</Text>
             <Text style={{ fontSize: 12, color: '#888', lineHeight: 17, marginBottom: 12 }}>
@@ -384,6 +410,7 @@ const es = StyleSheet.create({
   fieldLabel: { fontSize: 14, fontWeight: '600', color: '#333', marginBottom: 8 },
   input: { height: 48, borderRadius: 12, borderWidth: 1.5, borderColor: '#ECECEC', backgroundColor: '#FAFAFA', paddingHorizontal: 14, fontSize: 15, color: '#111', marginBottom: 16 },
   inputError: { borderColor: '#EF5350', backgroundColor: '#FFF5F5' },
+  errorTxt: { fontSize: 12, color: '#C62828', lineHeight: 17, marginTop: -10, marginBottom: 16 },
   row: { flexDirection: 'row', alignItems: 'flex-start' },
   submitBtn: { borderRadius: 14, overflow: 'hidden', marginTop: 8, shadowColor: '#E53935', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.35, shadowRadius: 10, elevation: 6 },
   submitGradient: { height: 54, alignItems: 'center', justifyContent: 'center' },
