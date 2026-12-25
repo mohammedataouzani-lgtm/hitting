@@ -64,6 +64,7 @@ let echecVersionFiche = false;
 // supprimée répond 403 INVALID_PERMISSIONS_OR_MODEL_NOT_FOUND, pas 404.
 let airtable403SiAbsente = false;
 let echecDestroy = null; // statut HTTP renvoyé par destroy(), ou null
+let reponsePatch = {}; // réponse d'Airtable à axios.patch
 let echecAxiosPost = null; // réponse d'erreur d'axios.post, ou null
 function resetTables() {
   firestoreDocs = {};
@@ -234,7 +235,7 @@ const mocks = {
       if (echecAxiosPost) { const e = new Error("Request failed"); e.response = echecAxiosPost; throw e; }
       return { data: { id: ID(98) } };
     },
-    patch: async (url, body) => { calls.push({ op: "axios.patch", url, body }); return { data: {} }; },
+    patch: async (url, body) => { calls.push({ op: "axios.patch", url, body }); return { data: reponsePatch }; },
     get: async (url) => { calls.push({ op: "axios.get", url }); return { data: {} }; },
     delete: async (url) => { calls.push({ op: "axios.delete", url }); return {}; },
   },
@@ -616,6 +617,50 @@ async function test(name, f) {
   await test("updateBoxeur : son propre boxeur → 200", async () => {
     const r = await call("updateBoxeur", "tok-alice", { boxeurId: BOX_ALICE, nom: "Ok" });
     assert.strictEqual(r.statusCode, 200);
+    // Anciennes versions de l'app : sans poids, le poids n'est pas touché
+    assert.deepStrictEqual(calls.find((c) => c.op === "axios.patch").body.fields, { "Nom du boxeur": "Ok" });
+    assert.deepStrictEqual(r.body, { success: true });
+  });
+  await test("updateBoxeur : poids enregistré, catégorie calculée renvoyée, sans date de naissance", async () => {
+    tables.Boxeurs.find((b) => b.id === BOX_ALICE).fields["Catégorie de poids"] = "Seniors H - +75-81 kg (Moyen)";
+    for (const [poids, enregistre, categoriePoids] of [["84,9", 84.9, "Seniors - 80-85 kg"], ["85.0", 85, "Seniors - 85-90 kg"], [79.9, 79.9, "Seniors - 75-80 kg"]]) {
+      const r = await call("updateBoxeur", "tok-alice", { boxeurId: BOX_ALICE, poids });
+      assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
+      assert.deepStrictEqual(r.body, { success: true, poids: enregistre, categoriePoids });
+      assert.deepStrictEqual(calls.find((c) => c.op === "axios.patch").body.fields, { Poids: enregistre });
+      assert.ok(!/2000-05-10|naissance/i.test(JSON.stringify(calls.filter((c) => ["log", "warn", "axios.patch"].includes(c.op)))));
+    }
+  });
+  await test("updateBoxeur : la réponse suit le poids réellement enregistré par Airtable (arrondi compris)", async () => {
+    reponsePatch = { fields: { Poids: 85, "Date de naissance": "2000-05-10" } };
+    try {
+      const r = await call("updateBoxeur", "tok-alice", { boxeurId: BOX_ALICE, poids: 84.9 });
+      assert.deepStrictEqual(r.body, { success: true, poids: 85, categoriePoids: "Seniors - 85-90 kg" });
+    } finally { reponsePatch = {}; }
+  });
+  await test("updateBoxeur : poids invalide → 400 en français, rien enregistré (ni nom, ni photo)", async () => {
+    for (const poids of ["", null, "abc", 29.9, 200.1, "80,55", -80, [80]]) {
+      const r = await call("updateBoxeur", "tok-alice", { boxeurId: BOX_ALICE, nom: "Ok", photoBoxeurBase64: "/9j/4AAQ", poids });
+      assert.strictEqual(r.statusCode, 400, JSON.stringify(poids));
+      assert.strictEqual(r.body.code, "POIDS_INVALIDE");
+      assert.ok(r.body.error.includes("entre 30 et 200 kg"));
+      assert.ok(!calls.some((c) => c.op === "axios.patch" || c.op.startsWith("storage.")), JSON.stringify(poids));
+    }
+  });
+  await test("updateBoxeur : poids du boxeur d'un autre coach → 403 ; fiche en attente → 404 ; rien modifié", async () => {
+    for (const [boxeurId, statut] of [[BOX_BOB, 403], [ATTENTE_ALICE, 404]]) {
+      const r = await call("updateBoxeur", "tok-alice", { boxeurId, poids: 80 });
+      assert.strictEqual(r.statusCode, statut);
+      assert.ok(!calls.some((c) => c.op === "axios.patch"));
+    }
+  });
+  await test("changement de poids → adversaires recalculés dès l'appel suivant", async () => {
+    const adversairesAlice = async () => (await call("getMatchsPossibles", "tok-alice", {}, {}, { boxeurId: BOX_ALICE })).body.matchs.map((m) => m.adversaireId);
+    assert.deepStrictEqual(await adversairesAlice(), [BOX_BOB]);
+    tables.Boxeurs.find((b) => b.id === BOX_ALICE).fields.Poids = 86;
+    assert.deepStrictEqual(await adversairesAlice(), []);
+    tables.Boxeurs.find((b) => b.id === BOX_ALICE).fields.Poids = 84.9;
+    assert.deepStrictEqual(await adversairesAlice(), [BOX_BOB]);
   });
 
   // --- deleteCoachAccount ---

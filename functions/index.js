@@ -14,6 +14,7 @@ const coachsDemandes = require("./coachsDemandes");
 const imagesRecues = require("./imagesRecues");
 const adversaires = require("./lib/adversaires");
 const { libelleCategoriePoids } = require("./lib/categoriesFFBoxe");
+const { MESSAGE_POIDS, lirePoids } = require("./lib/poids");
 const axios = require("axios");
 const crypto = require("crypto");
 const Airtable = require("airtable");
@@ -939,6 +940,13 @@ exports.changerEmailCoach = onRequest({
   }
 });
 
+// Catégorie de poids calculée : le champ texte d'Airtable n'est pas recalculé
+// quand le poids change. Il ne sert que si une donnée manque.
+// f : champs d'une fiche Boxeurs ou « Boxeurs en attente ».
+const categoriePoidsDe = (f) =>
+  libelleCategoriePoids({ dateNaissance: f['Date de naissance'], sexe: f['Sexe'], poids: f['Poids'] })
+  || f['Catégorie de poids'] || '';
+
 // ===== CLOUD FUNCTION v2: getBoxeurs =====
 exports.getBoxeurs = onRequest({
   secrets: ["AIRTABLE_SECRET_KEY", "AIRTABLE_BASE_ID_SECURE"]
@@ -965,11 +973,6 @@ exports.getBoxeurs = onRequest({
     // est porté par chaque requête du client ci-dessous.)
     let boxeurs = [];
     let boxeursEnAttente = [];
-    // Catégorie de poids calculée : le champ texte d'Airtable n'est pas recalculé
-    // quand le poids change. Il ne sert que si une donnée manque.
-    const categoriePoidsDe = (f) =>
-      libelleCategoriePoids({ dateNaissance: f['Date de naissance'], sexe: f['Sexe'], poids: f['Poids'] })
-      || f['Catégorie de poids'] || '';
     try {
       const base = new Airtable({ apiKey: process.env.AIRTABLE_SECRET_KEY, requestTimeout: 10000 }).base(process.env.AIRTABLE_BASE_ID_SECURE);
 
@@ -1076,7 +1079,7 @@ exports.updateBoxeur = onRequest({
     const auth = await authentifierCoach(req, res, base);
     if (!auth) return;
     const firebaseUID = auth.uid;
-    const { boxeurId, nom, prenom, victoires, defaites, nuls, ko, photoBoxeurBase64 } = req.body || {};
+    const { boxeurId, nom, prenom, poids, victoires, defaites, nuls, ko, photoBoxeurBase64 } = req.body || {};
     if (!estIdAirtable(boxeurId)) return res.status(400).json({ error: "boxeurId manquant ou invalide" });
 
     // Le boxeur doit être lié au coach connecté (lien Boxeurs.Coach, celui
@@ -1091,6 +1094,11 @@ exports.updateBoxeur = onRequest({
     const coachsDuBoxeur = Array.isArray((boxeurRecord.fields || {})["Coach"]) ? boxeurRecord.fields["Coach"] : [];
     if (!coachsDuBoxeur.includes(auth.coach.id)) return res.status(403).json({ error: "Ce boxeur n'appartient pas à ce coach" });
 
+    // Poids : absent des anciennes versions de l'app (alors inchangé), sinon
+    // contrôlé avant toute écriture : 400, rien modifié.
+    const nouveauPoids = poids === undefined ? undefined : lirePoids(poids);
+    if (nouveauPoids === null) return res.status(400).json({ error: MESSAGE_POIDS, code: "POIDS_INVALIDE" });
+
     // Format et taille contrôlés avant toute écriture (A8) : 400, rien modifié.
     const photos = imagesRecues.lireImages({ photoBoxeur: photoBoxeurBase64 });
     if (!photos.ok) return imagesRecues.refuserImage(res, photos);
@@ -1099,6 +1107,7 @@ exports.updateBoxeur = onRequest({
     const fields = {};
     if (nom !== undefined) fields["Nom du boxeur"] = nom;
     if (prenom !== undefined) fields["Prénom"] = prenom;
+    if (nouveauPoids !== undefined) fields["Poids"] = nouveauPoids;
     if (victoires !== undefined) fields["Victoires "] = parseInt(victoires) || 0;
     if (defaites !== undefined) fields["Défaites "] = parseInt(defaites) || 0;
     if (nuls !== undefined) fields["Nuls "] = parseInt(nuls) || 0;
@@ -1106,8 +1115,16 @@ exports.updateBoxeur = onRequest({
     if (photoBoxeurUrl) fields["Photo du boxeur"] = [{ url: photoBoxeurUrl }];
     const apiKey = process.env.AIRTABLE_SECRET_KEY;
     const baseId = process.env.AIRTABLE_BASE_ID_SECURE;
-    await axios.patch(`https://api.airtable.com/v0/${baseId}/Boxeurs/${boxeurId}`, { fields }, { headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }, timeout: 10000 });
-    return res.status(200).json({ success: true });
+    const reponse = await axios.patch(`https://api.airtable.com/v0/${baseId}/Boxeurs/${boxeurId}`, { fields }, { headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }, timeout: 10000 });
+    if (nouveauPoids === undefined) return res.status(200).json({ success: true });
+    // Poids tel qu'Airtable l'a enregistré, et sa catégorie, pour que l'app les
+    // affiche aussitôt. Aucun autre champ de la fiche n'est renvoyé.
+    const poidsEnregistre = ((reponse.data || {}).fields || {})["Poids"] ?? nouveauPoids;
+    return res.status(200).json({
+      success: true,
+      poids: poidsEnregistre,
+      categoriePoids: categoriePoidsDe({ ...boxeurRecord.fields, "Poids": poidsEnregistre }),
+    });
   } catch (error) {
     console.error("❌ Erreur updateBoxeur:", error.response ? error.response.data : error.message);
     return res.status(500).json({ error: "Erreur interne du serveur" });
